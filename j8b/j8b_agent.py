@@ -11,6 +11,9 @@ Ortam:
   STATE_FILE    ./.home.json (uuid + mqtt kimliği)  — add-on'da /data/home.json
   INSTALL_TYPE  os | container | core | dev
 İlke: config gelmeden hiçbir state yayınlanmaz; yalnız expose listesindekiler çıkar; attributes'tan kayıt defterinde olanlar atılır.
+0.7.0: SİSTEM GÜNCELLEMELERİ — HA'nın update.* öğeleri (Core, OS, Supervisor, eklentiler, HACS, cihaz yazılımı)
+       açığa çıkarma listesinden BAĞIMSIZ olarak j8b/<uuid>/updates (retained) konusuna yayınlanır; cmd
+       {domain:j8b, service:update_install, entity_id:update.*, backup} ile kurulum başlatılır (yetki bulutta: admin+).
 0.6.1: 0.6.0 imajına yanlışlıkla 0.5.0 kodu girmişti (kopya düzenlenmiş, yayın kaynağı agent/ ezmişti); içerik 0.6.0.
 0.6.0: BULUT BAĞLANTISI HA'DAN BAĞIMSIZ — HA yeniden başlarken ajan buluttan KOPMAZ (ölçüm: Pi 3'te günde ~54 kopma).
        status'a ha_state + teşhis telemetrisi (uptime, host_uptime, bellek, ha_drops, mq_drops, last_drop);
@@ -30,7 +33,7 @@ except Exception:  # pragma: no cover
 import aiohttp
 import paho.mqtt.client as mqtt
 
-AGENT_VERSION = "0.6.1"
+AGENT_VERSION = "0.7.0"
 START_TS = time.time()
 log = logging.getLogger("j8b")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -145,7 +148,8 @@ class HA:
                 fut = self.pending.pop(d["id"], None)
                 if fut and not fut.done():
                     if d.get("success"): fut.set_result(d.get("result"))
-                    else: fut.set_exception(RuntimeError(str(d.get("error"))))
+                    else:                                          # HA hatası {code,message} → okunur metin (kullanıcıya gider)
+                        e = d.get("error"); fut.set_exception(RuntimeError(str(e.get("message") or e.get("code")) if isinstance(e, dict) else str(e)))
             elif d.get("type") == "event" and self.on_event:
                 await self.on_event(d["event"])
         raise ConnectionError("HA websocket kapandı")
@@ -185,6 +189,8 @@ class Agent:
         # 0.6.0: HA ve bulut AYRI izlenir
         self.ha_up = False; self.ha_state = "starting"; self.ha_down_since = None
         self.ha_drops = 0; self.mq_drops = 0; self.mq_connected = False; self._mq_seen = False; self.last_drop = ""
+        # 0.7.0: sistem güncellemeleri
+        self.dev_info = {}; self._upd_sig = None; self._upd_timer = None; self.install_tasks = {}
         m = st["mqtt"]
         self.mq = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=m["user"], protocol=mqtt.MQTTv311, clean_session=True)
         self.mq.username_pw_set(m["user"], m["pass"])
@@ -257,6 +263,7 @@ class Agent:
             for ident in d.get("identifiers") or []:
                 if isinstance(ident, (list, tuple)) and ident: integ = str(ident[0]); break
             dev_area[d["id"]] = d.get("area_id") or ""
+            self.dev_info[d["id"]] = {"integration": integ, "name": d.get("name_by_user") or d.get("name") or "", "model": d.get("model") or ""}
             out_dev.append({"device_id": d["id"], "name": d.get("name_by_user") or d.get("name") or "", "manufacturer": d.get("manufacturer") or "",
                             "model": d.get("model") or "", "area_id": d.get("area_id") or "", "integration": integ,
                             "iot_class": await self.iot_class(integ), "sw_version": d.get("sw_version") or ""})
@@ -286,6 +293,89 @@ class Agent:
         self.pub("registry", payload, 1, True)
         log.info("Kayıt defteri yayınlandı: %d alan, %d cihaz, %d entity", len(areas), len(out_dev), len(out_ent))
         self._states = states
+        self.publish_updates(force=True)
+
+    # --- 0.7.0 sistem güncellemeleri
+    # NEDEN açığa çıkarma listesinden bağımsız: güncelleme bir CİHAZ değil evin bakım bilgisidir; kullanıcı onu
+    # "Cihazlarını seç" listesinde aramaz. Yetki kapısı bulutta (yalnız ev sahibi/yönetici görür ve başlatır).
+    UPD_FEAT_BACKUP = 8
+    def update_kind(self, eid):
+        if eid == "update.home_assistant_core_update": return "core"
+        if eid == "update.home_assistant_operating_system_update": return "os"
+        if eid == "update.home_assistant_supervisor_update": return "supervisor"
+        dev = self.dev_info.get((self.registry.get(eid) or {}).get("device_id") or "", {})
+        if dev.get("integration") == "hassio": return "addon"
+        if dev.get("integration") == "hacs": return "hacs"
+        return "device"
+
+    def updates_payload(self):
+        out = []
+        for eid, st in sorted(self._states.items()):
+            if not eid.startswith("update.") or not st: continue
+            if (self.registry.get(eid) or {}).get("disabled"): continue
+            a = st.get("attributes") or {}; ip = a.get("in_progress")
+            pct = a.get("update_percentage")
+            if pct is None and isinstance(ip, (int, float)) and not isinstance(ip, bool): pct = ip
+            kind = self.update_kind(eid)
+            dev = self.dev_info.get((self.registry.get(eid) or {}).get("device_id") or "", {})
+            out.append({"entity_id": eid, "kind": kind, "title": a.get("title") or a.get("friendly_name") or eid,
+                        "installed": a.get("installed_version"), "latest": a.get("latest_version"),
+                        "available": st.get("state") == "on", "in_progress": bool(ip), "pct": pct,
+                        "release_url": a.get("release_url") or "", "summary": (a.get("release_summary") or "")[:400],
+                        "skipped": a.get("skipped_version"), "auto": bool(a.get("auto_update")),
+                        "backup": bool(int(a.get("supported_features") or 0) & self.UPD_FEAT_BACKUP),
+                        "self": kind == "addon" and (dev.get("name") or "").strip().lower() == "j8b"})
+        return out
+
+    def publish_updates(self, force=False):
+        """Değiştiyse yayınla (retained). İlerleme yüzdesi sık değişir → olay başına değil, 2 sn'de bir toplu."""
+        if not self.mq_connected: return
+        items = self.updates_payload(); sig = json.dumps(items, sort_keys=True)
+        if not force and sig == self._upd_sig: return
+        self._upd_sig = sig
+        self.pub("updates", {"items": items, "ts": int(time.time())}, 1, True)
+        log.info("Sistem güncellemeleri yayınlandı: %d öğe, %d hazır", len(items), sum(1 for x in items if x["available"]))
+
+    def schedule_updates(self):
+        if self._upd_timer is None:
+            self._upd_timer = self.loop.call_later(2, self._fire_updates)
+    def _fire_updates(self):
+        self._upd_timer = None
+        try: self.publish_updates()
+        except Exception as e: log.warning("güncelleme listesi yayınlanamadı: %s", e)
+
+    async def install_update(self, c):
+        """update.install'ı başlatır. HA ilk 8 sn'de reddederse (sürüm yok, desteklenmiyor…) ack HATA; sürüyorsa ack
+        'başladı' — kurulum dakikalar sürer, Core/OS/j8b kurulumu HA'yı (ve ajanı) yeniden başlatır, bu beklenir.
+        Sonuç buluta event/update_result ile gider; bağlantı kopması sonucu DEĞİLDİR (yeniden başlama)."""
+        eid = str(c.get("entity_id") or "")
+        if not eid.startswith("update.") or eid not in self._states: raise ValueError("güncelleme öğesi yok: " + eid)
+        if not self.ha_up or self.ha is None: raise RuntimeError("Home Assistant şu an yanıt vermiyor (yeniden başlıyor olabilir)")
+        st = self._states[eid]; a = st.get("attributes") or {}
+        if st.get("state") != "on": raise RuntimeError("Bu öğe için yüklenecek güncelleme yok")
+        if a.get("in_progress"): raise RuntimeError("Bu güncelleme zaten yükleniyor")
+        if eid in self.install_tasks and not self.install_tasks[eid].done(): raise RuntimeError("Bu güncelleme zaten yükleniyor")
+        data = {}
+        if c.get("backup") and int(a.get("supported_features") or 0) & self.UPD_FEAT_BACKUP: data["backup"] = True
+        target = a.get("latest_version"); ha = self.ha; acked = [False]   # ack gittikten SONRA gelen hata event ile bildirilir (önceki ack'te)
+        async def kur():
+            try:
+                await ha.call({"type": "call_service", "domain": "update", "service": "install", "service_data": data, "target": {"entity_id": eid}}, timeout=3600)
+                log.info("Güncelleme tamam: %s → %s", eid, target)
+                if self.mq_connected: self.pub("event/update_result", {"entity_id": eid, "ok": True, "version": target, "ts": int(time.time())}, 1, False)
+            except (ConnectionError, aiohttp.ClientError, asyncio.CancelledError):
+                log.info("Güncelleme sırasında HA bağlantısı kapandı (%s) — yeniden başlama bekleniyor", eid)
+            except asyncio.TimeoutError:
+                log.warning("Güncelleme 60 dk'da bitmedi: %s", eid)
+            except Exception as e:
+                log.warning("Güncelleme başarısız: %s — %s", eid, e)
+                if acked[0] and self.mq_connected: self.pub("event/update_result", {"entity_id": eid, "ok": False, "error": str(e)[:200], "ts": int(time.time())}, 1, False)
+                return e
+        t = asyncio.ensure_future(kur()); self.install_tasks[eid] = t
+        done, _ = await asyncio.wait({t}, timeout=8)
+        if done and isinstance(t.result(), Exception): raise t.result()
+        acked[0] = True
+        log.info("Güncelleme başlatıldı: %s → %s%s", eid, target, " (yedekli)" if data else "")
 
     def exposed(self, eid): return self.expose_all or eid in self.expose
 
@@ -343,7 +433,9 @@ class Agent:
         rid = topic.rsplit("/", 1)[-1]; ok = False; err = None
         try:
             c = json.loads(payload)
-            if isinstance(c.get("actions"), list):                 # M7: sahne — çoklu eylem, tek ack
+            if c.get("domain") == "j8b" and c.get("service") == "update_install":   # 0.7.0 sistem güncellemesi
+                await self.install_update(c); ok = True
+            elif isinstance(c.get("actions"), list):                 # M7: sahne — çoklu eylem, tek ack
                 errs = await self.run_actions(c["actions"]); ok = not errs; err = "; ".join(errs)[:200] or None
             else:
                 await self.call_action(c); ok = True
@@ -499,6 +591,7 @@ class Agent:
         d = ev.get("data", {}); eid = d.get("entity_id"); new = d.get("new_state"); old = d.get("old_state") or self._states.get(eid)
         if new is None: return
         self._states[eid] = new
+        if eid.startswith("update."): self.schedule_updates()
         if self.exposed(eid): self.publish_state(eid, new)
         if self.rules: self.eval_rules(eid, old, new)
 

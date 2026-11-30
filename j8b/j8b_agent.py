@@ -11,6 +11,10 @@ Ortam:
   STATE_FILE    ./.home.json (uuid + mqtt kimliği)  — add-on'da /data/home.json
   INSTALL_TYPE  os | container | core | dev
 İlke: config gelmeden hiçbir state yayınlanmaz; yalnız expose listesindekiler çıkar; attributes'tan kayıt defterinde olanlar atılır.
+0.6.1: 0.6.0 imajına yanlışlıkla 0.5.0 kodu girmişti (kopya düzenlenmiş, yayın kaynağı agent/ ezmişti); içerik 0.6.0.
+0.6.0: BULUT BAĞLANTISI HA'DAN BAĞIMSIZ — HA yeniden başlarken ajan buluttan KOPMAZ (ölçüm: Pi 3'te günde ~54 kopma).
+       status'a ha_state + teşhis telemetrisi (uptime, host_uptime, bellek, ha_drops, mq_drops, last_drop);
+       HA yokken komuta anında açık hata; temiz kapanış (önce offline yayınla, sonra disconnect, en son loop_stop).
 0.5.0: zaman ve güneş tetikleri (config.automations[].trigger.type = time|sun) — evde zamanlanır, internet gerekmez
 0.4.0: j8b.weather sanal cihazı — HA koordinatlarıyla Open-Meteo anlık hava (15 dk), kartta + otomasyon tetiğinde; bulut yükü yok
 0.2.1 (M8): eylem {notify:"metin"} → event/notify (bulut bildirime çevirir)
@@ -26,7 +30,8 @@ except Exception:  # pragma: no cover
 import aiohttp
 import paho.mqtt.client as mqtt
 
-AGENT_VERSION = "0.5.0"
+AGENT_VERSION = "0.6.1"
+START_TS = time.time()
 log = logging.getLogger("j8b")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
 
@@ -45,6 +50,26 @@ STATE_FILE = os.environ.get("STATE_FILE") or ("/data/home.json" if os.path.isdir
 INSTALL    = os.environ.get("INSTALL_TYPE") or ("os" if _SUP else "dev")
 HAOS_VERSION = ""
 STRIP_ATTR = {"friendly_name", "icon", "supported_features", "attribution", "entity_picture"}
+
+
+# ---------------------------------------------------------------- teşhis (0.6.0)
+def _proc_meminfo():
+    """Bellek (MB). Add-on konteynerinde /proc/meminfo CİHAZIN belleğini gösterir. Yoksa (Mac) None."""
+    try:
+        d = {}
+        with open("/proc/meminfo") as f:
+            for l in f:
+                k, v = l.split(":", 1); d[k] = int(v.split()[0])
+        return {"total_mb": d["MemTotal"] // 1024, "avail_mb": d.get("MemAvailable", d.get("MemFree", 0)) // 1024}
+    except Exception:
+        return None
+
+def _host_uptime():
+    """Cihazın (çekirdeğin) çalışma süresi, sn. Konteyner çekirdeği paylaşır → küçükse Pi'nin KENDİSİ yeniden başlamıştır."""
+    try:
+        with open("/proc/uptime") as f: return int(float(f.read().split()[0]))
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------- eşleştirme
@@ -125,6 +150,11 @@ class HA:
                 await self.on_event(d["event"])
         raise ConnectionError("HA websocket kapandı")
 
+    def fail_pending(self, why):
+        for fut in self.pending.values():
+            if not fut.done(): fut.set_exception(ConnectionError(why))
+        self.pending.clear()
+
 
 # ---------------------------------------------------------------- ajan
 WEATHER_EID = "weather.j8b_hava"
@@ -151,7 +181,10 @@ class Agent:
         self.lat = None; self.lon = None; self.weather_task = None                                       # 0.4.0 hava (Open-Meteo)
         self.sun = {}; self.sched_fired = {}; self.sched_task = None                                       # 0.5.0 zaman/güneş tetikleri
         self.registry = {}; self.iot_cache = {}; self.ha = None; self.ha_version = ""
-        self.loop = None; self.q = asyncio.Queue()
+        self.loop = None; self.q = asyncio.Queue(); self.session = None
+        # 0.6.0: HA ve bulut AYRI izlenir
+        self.ha_up = False; self.ha_state = "starting"; self.ha_down_since = None
+        self.ha_drops = 0; self.mq_drops = 0; self.mq_connected = False; self._mq_seen = False; self.last_drop = ""
         m = st["mqtt"]
         self.mq = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=m["user"], protocol=mqtt.MQTTv311, clean_session=True)
         self.mq.username_pw_set(m["user"], m["pass"])
@@ -170,11 +203,14 @@ class Agent:
                 self.loop.call_soon_threadsafe(self.q.put_nowait, ("revoked", str(rc)))
             return
         self.auth_fail = 0
+        if self._mq_seen: self.mq_drops += 1
+        self._mq_seen = True
         log.info("MQTT bağlı (rc=%s)", rc)
         c.subscribe([(self.root + "/config", 1), (self.root + "/cmd/#", 1)])
         self.loop.call_soon_threadsafe(self.q.put_nowait, ("connected", None))
     def _on_disconnect(self, c, u, flags, rc, props=None):
         log.warning("MQTT koptu (rc=%s)", rc)
+        if self.loop: self.loop.call_soon_threadsafe(self.q.put_nowait, ("disconnected", str(rc)))
     def _on_message(self, c, u, msg):
         self.loop.call_soon_threadsafe(self.q.put_nowait, ("msg", (msg.topic, msg.payload)))
 
@@ -182,8 +218,23 @@ class Agent:
         self.mq.publish(self.root + "/" + sub, json.dumps(obj, ensure_ascii=False, separators=(",", ":")), qos=qos, retain=retain)
 
     # --- durum / kayıt defteri
+    def status_payload(self, online=True):
+        return {"online": online, "agent": AGENT_VERSION, "ha": self.ha_version, "haos": HAOS_VERSION, "install": INSTALL, "ts": int(time.time()),
+                "ha_state": self.ha_state, "ha_down_since": self.ha_down_since,
+                "uptime": int(time.time() - START_TS), "host_uptime": _host_uptime(), "mem": _proc_meminfo(),
+                "ha_drops": self.ha_drops, "mq_drops": self.mq_drops, "last_drop": self.last_drop}
+
     def publish_status(self, online=True):
-        self.pub("status", {"online": online, "agent": AGENT_VERSION, "ha": self.ha_version, "haos": HAOS_VERSION, "install": INSTALL, "ts": int(time.time())}, 1, True)
+        self.pub("status", self.status_payload(online), 1, True)
+
+    def set_ha(self, up, why=""):
+        """HA durum geçişi. Değişince bulut HEMEN öğrenir (60 sn'lik periyodu beklemez)."""
+        if up == self.ha_up and self.ha_state != "starting": return
+        if not up and self.ha_up:
+            self.ha_drops += 1; self.last_drop = ("ha: " + why)[:120]
+        self.ha_up = up; self.ha_state = "up" if up else "down"
+        self.ha_down_since = None if up else (self.ha_down_since or int(time.time()))
+        if self.mq_connected: self.publish_status(True)
 
     async def iot_class(self, integration):
         if not integration: return ""
@@ -270,6 +321,8 @@ class Agent:
     async def call_action(self, a):
         """Tek eylem {entity_id, service, data}: yalnız açığa çıkarılmış entity; domain entity_id'den türetilir."""
         eid = a["entity_id"]; domain = eid.split(".", 1)[0]
+        if not self.ha_up or self.ha is None:
+            raise RuntimeError("Home Assistant şu an yanıt vermiyor (yeniden başlıyor olabilir)")
         if not self.exposed(eid): raise PermissionError("entity açığa çıkarılmamış: " + eid)
         if a.get("domain") and a["domain"] != domain: raise ValueError("domain uyuşmuyor")
         await self.ha.call({"type": "call_service", "domain": domain, "service": a["service"], "service_data": a.get("data") or {}, "target": {"entity_id": eid}})
@@ -449,45 +502,100 @@ class Agent:
         if self.exposed(eid): self.publish_state(eid, new)
         if self.rules: self.eval_rules(eid, old, new)
 
-    # --- ana döngü
-    async def run(self):
+    # --- ana döngü (0.6.0): BULUT ÖNCE ve HA'dan BAĞIMSIZ
+    # ⚠ 0.5.0'da run() önce HA'ya bağlanıyordu, HA soketi düşünce main() MQTT dahil HER ŞEYİ kapatıp baştan
+    #   kuruyordu → HA Core her yeniden başladığında (Pi 3'te dakikalar) bulut evi "çevrimdışı" görüyordu.
+    #   Artık MQTT ajanın ömrü boyunca TEK bağlantı; HA ayrı döngüde düşer/kalkar, buluta "ha_state" bildirir.
+    async def run(self, stop):
         self.loop = asyncio.get_event_loop()
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None)) as session:
-            self.ha = HA(session); self.ha.on_event = self.on_ha_event
-            self.ha_version = await self.ha.connect()
-            reader = asyncio.create_task(self.ha.reader())
+            self.session = session
             m = self.st["mqtt"]
             self.mq.connect_async(m["host"], int(m["port"]), keepalive=60); self.mq.loop_start()
-            await self.ha.call({"type": "subscribe_events", "event_type": "state_changed"})
-            try:                                                   # HA'nın saat dilimi → otomasyon saat koşulları
-                cfg = await self.ha.call({"type": "get_config"}); tzname = (cfg or {}).get("time_zone") or ""
-                self.tz = ZoneInfo(tzname) if (tzname and ZoneInfo) else None
-                if (cfg or {}).get("latitude") is not None: self.lat = float(cfg["latitude"]); self.lon = float(cfg["longitude"])
-                log.info("Saat dilimi: %s · konum: %s", tzname or "sistem", ("%.3f,%.3f" % (self.lat, self.lon)) if self.lat is not None else "yok")
+            ha_task = asyncio.create_task(self.ha_loop())
+            try:
+                await self.msg_loop(stop)
+            finally:
+                ha_task.cancel()
+                for t in (self.weather_task, self.sched_task):
+                    if t: t.cancel()
+
+    async def ha_loop(self):
+        """HA bağlantısını sürekli ayakta tutar. Kopunca bulut bağlantısına DOKUNMAZ; yalnız ha_state=down yayınlar."""
+        backoff = 2
+        while True:
+            try:
+                self.ha = HA(self.session); self.ha.on_event = self.on_ha_event
+                self.ha_version = await self.ha.connect()
+                reader = asyncio.create_task(self.ha.reader())
+                await self.ha.call({"type": "subscribe_events", "event_type": "state_changed"})
+                try:                                               # HA'nın saat dilimi → otomasyon saat koşulları
+                    cfg = await self.ha.call({"type": "get_config"}); tzname = (cfg or {}).get("time_zone") or ""
+                    self.tz = ZoneInfo(tzname) if (tzname and ZoneInfo) else None
+                    if (cfg or {}).get("latitude") is not None: self.lat = float(cfg["latitude"]); self.lon = float(cfg["longitude"])
+                    log.info("Saat dilimi: %s · konum: %s", tzname or "sistem", ("%.3f,%.3f" % (self.lat, self.lon)) if self.lat is not None else "yok")
+                except Exception as e:
+                    log.warning("Saat dilimi alınamadı (%s); sistem saati kullanılacak", e)
+                if self.lat is not None and self.weather_task is None:
+                    self.weather_task = asyncio.create_task(self.weather_loop(self.session))
+                self.set_ha(True); backoff = 2
+                if self.mq_connected:                              # HA'da kesinti sırasında değişen olabilir
+                    await self.sync_registry(); self.publish_all_exposed()
+                await reader                                       # HA kapanınca istisna fırlatır
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
-                log.warning("Saat dilimi alınamadı (%s); sistem saati kullanılacak", e)
-            last_status = 0
-            while True:
-                try:
-                    kind, data = await asyncio.wait_for(self.q.get(), timeout=5)
-                except asyncio.TimeoutError:
-                    kind, data = None, None
-                if reader.done(): reader.result()
-                if kind == "revoked":
-                    log.error("Ev bulutta silinmiş ya da kimliği iptal edilmiş (%s). Eşleşme dosyası kaldırıldı; j8b uygulamasından yeni kod alıp Yapılandırma'ya yazın.", data)
-                    try: os.remove(STATE_FILE)
-                    except Exception: pass
-                    raise SystemExit(4)
+                why = (str(e) or e.__class__.__name__)[:100]
+                if self.ha: self.ha.fail_pending(why)
+                was_up = self.ha_up
+                self.set_ha(False, why)
+                if was_up: log.warning("HA bağlantısı koptu (%s) — bulut bağlantısı AÇIK kalıyor; %d sn sonra yeniden", why, backoff)
+                else: log.info("HA henüz yanıt vermiyor (%s) — %d sn sonra yeniden", why, backoff)
+                await asyncio.sleep(backoff); backoff = min(backoff * 2, 10)   # yerel bağlantı, denemek ucuz; otomasyonlar HA'ya bağlanana kadar KÖR
+
+    async def msg_loop(self, stop):
+        """Buluttan gelenler. Bir işleyicinin hatası döngüyü (ve bulut bağlantısını) DÜŞÜRMEZ."""
+        last_status = 0
+        while not stop.is_set():
+            try:
+                kind, data = await asyncio.wait_for(self.q.get(), timeout=5)
+            except asyncio.TimeoutError:
+                kind, data = None, None
+            if kind == "revoked":
+                log.error("Ev bulutta silinmiş ya da kimliği iptal edilmiş (%s). Eşleşme dosyası kaldırıldı; j8b uygulamasından yeni kod alıp Yapılandırma'ya yazın.", data)
+                try: os.remove(STATE_FILE)
+                except Exception: pass
+                raise SystemExit(4)
+            try:
                 if kind == "connected":
-                    if self.lat is not None and self.weather_task is None:
-                        self.weather_task = asyncio.create_task(self.weather_loop(session)); await asyncio.sleep(2)   # ilk hava verisi registry/state'e yetişsin
-                    self.publish_status(True); await self.sync_registry(); self.healthy = True
+                    self.mq_connected = True
+                    self.publish_status(True); last_status = time.time()
+                    if self.ha_up: await self.sync_registry()
+                    self.healthy = True
+                elif kind == "disconnected":
+                    self.mq_connected = False; self.last_drop = ("mqtt: " + str(data))[:120]
                 elif kind == "msg":
                     topic, payload = data
                     if topic.endswith("/config"): await self.handle_config(payload)
                     elif "/cmd/" in topic: await self.handle_cmd(topic, payload)
-                if time.time() - last_status >= 60:
-                    self.publish_status(True); last_status = time.time()
+            except Exception as e:
+                log.warning("mesaj işlenemedi (%s): %s", kind, e)
+            if self.mq_connected and time.time() - last_status >= 60:
+                self.publish_status(True); last_status = time.time()
+
+    def shutdown(self):
+        """Temiz kapanış. SIRA ÖNEMLİ: önce 'offline' yayınla ve gitmesini bekle, SONRA disconnect (DISCONNECT
+        paketi ağ döngüsü çalışırken gider), EN SON loop_stop. 0.5.0'da loop_stop önce çağrılıyordu → DISCONNECT
+        hiç gitmiyordu, broker 'unexpected eof' görüp LWT yayınlıyordu."""
+        try:
+            info = self.mq.publish(self.root + "/status", json.dumps(self.status_payload(False), separators=(",", ":")), qos=1, retain=True)
+            info.wait_for_publish(timeout=3)
+        except Exception:
+            pass
+        try: self.mq.disconnect()
+        except Exception: pass
+        try: self.mq.loop_stop()
+        except Exception: pass
 
 
 def _ts(iso):
@@ -499,8 +607,8 @@ def _ts(iso):
 
 
 async def main():
-    """Üst döngü: HA soketi düşerse ya da bir hata olursa ajan ÖLMEZ — artan bekleme ile yeniden bağlanır.
-    MQTT tarafını paho kendisi yeniden bağlar; HA tarafı burada. Son status LWT ile broker'da zaten 'offline' olur."""
+    """Üst döngü. HA kopmaları artık Agent İÇİNDE karşılanır (bulut bağlantısı açık kalır); buraya yalnız
+    beklenmeyen bir hata düşer — o zaman temiz kapanıp artan beklemeyle baştan kurulur."""
     if not HA_TOKEN: log.error("HA_TOKEN yok"); sys.exit(2)
     async with aiohttp.ClientSession() as s:
         await supervisor_info(s)
@@ -512,24 +620,19 @@ async def main():
     backoff = 2
     while not stop.is_set():
         agent = Agent(st)
-        task = asyncio.create_task(agent.run())
+        task = asyncio.create_task(agent.run(stop))
         stopper = asyncio.create_task(stop.wait())
-        done, _ = await asyncio.wait({task, stopper}, return_when=asyncio.FIRST_COMPLETED)
-        try:
-            agent.publish_status(False)
-        except Exception:
-            pass
-        try:
-            agent.mq.loop_stop(); agent.mq.disconnect()
-        except Exception:
-            pass
+        await asyncio.wait({task, stopper}, return_when=asyncio.FIRST_COMPLETED)
         if stop.is_set():
-            stopper.cancel(); task.cancel(); break
+            try: await asyncio.wait_for(task, timeout=8)               # msg_loop stop'u görüp çıkar
+            except Exception: task.cancel()
+        agent.shutdown()
         stopper.cancel()
-        err = task.exception() if task.done() else None
+        if stop.is_set(): break
+        err = task.exception() if task.done() and not task.cancelled() else None
         if isinstance(err, SystemExit):
             raise err
-        log.warning("Ajan döngüsü düştü (%s) — %d sn sonra yeniden bağlanılacak", err, backoff)
+        log.warning("Ajan döngüsü düştü (%s) — %d sn sonra baştan kurulacak", err, backoff)
         try:
             await asyncio.wait_for(stop.wait(), timeout=backoff)
         except asyncio.TimeoutError:

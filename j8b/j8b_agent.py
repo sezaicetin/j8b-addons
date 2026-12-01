@@ -11,6 +11,7 @@ Ortam:
   STATE_FILE    ./.home.json (uuid + mqtt kimliği)  — add-on'da /data/home.json
   INSTALL_TYPE  os | container | core | dev
 İlke: config gelmeden hiçbir state yayınlanmaz; yalnız expose listesindekiler çıkar; attributes'tan kayıt defterinde olanlar atılır.
+0.7.2: güncelleme öğesine 'installable' (HA update.install'ı destekliyor mu); HACS öğeleri entity platform'una göre 'hacs'.
 0.7.1: HA'dan silinen varlık (ör. kaldırılan eklentinin update.* öğesi) önbellekten ve güncelleme listesinden düşer.
 0.7.0: SİSTEM GÜNCELLEMELERİ — HA'nın update.* öğeleri (Core, OS, Supervisor, eklentiler, HACS, cihaz yazılımı)
        açığa çıkarma listesinden BAĞIMSIZ olarak j8b/<uuid>/updates (retained) konusuna yayınlanır; cmd
@@ -34,7 +35,7 @@ except Exception:  # pragma: no cover
 import aiohttp
 import paho.mqtt.client as mqtt
 
-AGENT_VERSION = "0.7.1"
+AGENT_VERSION = "0.7.2"
 START_TS = time.time()
 log = logging.getLogger("j8b")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -191,7 +192,7 @@ class Agent:
         self.ha_up = False; self.ha_state = "starting"; self.ha_down_since = None
         self.ha_drops = 0; self.mq_drops = 0; self.mq_connected = False; self._mq_seen = False; self.last_drop = ""
         # 0.7.0: sistem güncellemeleri
-        self.dev_info = {}; self._upd_sig = None; self._upd_timer = None; self.install_tasks = {}
+        self.dev_info = {}; self.ent_platform = {}; self._upd_sig = None; self._upd_timer = None; self.install_tasks = {}
         m = st["mqtt"]
         self.mq = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=m["user"], protocol=mqtt.MQTTv311, clean_session=True)
         self.mq.username_pw_set(m["user"], m["pass"])
@@ -268,9 +269,10 @@ class Agent:
             out_dev.append({"device_id": d["id"], "name": d.get("name_by_user") or d.get("name") or "", "manufacturer": d.get("manufacturer") or "",
                             "model": d.get("model") or "", "area_id": d.get("area_id") or "", "integration": integ,
                             "iot_class": await self.iot_class(integ), "sw_version": d.get("sw_version") or ""})
-        out_ent = []; self.registry = {}
+        out_ent = []; self.registry = {}; self.ent_platform = {}
         for e in ents:
-            eid = e["entity_id"]; st = states.get(eid, {}); attr = st.get("attributes", {}) if st else {}
+            eid = e["entity_id"]; self.ent_platform[eid] = e.get("platform") or ""
+            st = states.get(eid, {}); attr = st.get("attributes", {}) if st else {}
             item = {"entity_id": eid, "domain": eid.split(".", 1)[0], "device_class": e.get("device_class") or e.get("original_device_class") or attr.get("device_class", "") or "",
                     "name": e.get("name") or e.get("original_name") or attr.get("friendly_name", "") or eid, "device_id": e.get("device_id") or "",
                     "area_id": e.get("area_id") or dev_area.get(e.get("device_id") or "", ""), "unit": e.get("unit_of_measurement") or attr.get("unit_of_measurement", "") or "",
@@ -299,11 +301,14 @@ class Agent:
     # --- 0.7.0 sistem güncellemeleri
     # NEDEN açığa çıkarma listesinden bağımsız: güncelleme bir CİHAZ değil evin bakım bilgisidir; kullanıcı onu
     # "Cihazlarını seç" listesinde aramaz. Yetki kapısı bulutta (yalnız ev sahibi/yönetici görür ve başlatır).
-    UPD_FEAT_BACKUP = 8
+    UPD_FEAT_BACKUP = 8; UPD_FEAT_INSTALL = 1
     def update_kind(self, eid):
         if eid == "update.home_assistant_core_update": return "core"
         if eid == "update.home_assistant_operating_system_update": return "os"
         if eid == "update.home_assistant_supervisor_update": return "supervisor"
+        plat = self.ent_platform.get(eid, "")                  # 0.7.2: Meross LAN gibi HACS ogeleri cihaza bagli degil → platform'a bak
+        if plat == "hacs": return "hacs"
+        if plat == "hassio": return "addon"
         dev = self.dev_info.get((self.registry.get(eid) or {}).get("device_id") or "", {})
         if dev.get("integration") == "hassio": return "addon"
         if dev.get("integration") == "hacs": return "hacs"
@@ -325,6 +330,7 @@ class Agent:
                         "release_url": a.get("release_url") or "", "summary": (a.get("release_summary") or "")[:400],
                         "skipped": a.get("skipped_version"), "auto": bool(a.get("auto_update")),
                         "backup": bool(int(a.get("supported_features") or 0) & self.UPD_FEAT_BACKUP),
+                        "installable": bool(int(a.get("supported_features") or 0) & self.UPD_FEAT_INSTALL),
                         "self": kind == "addon" and (dev.get("name") or "").strip().lower() == "j8b"})
         return out
 

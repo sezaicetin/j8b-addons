@@ -11,6 +11,7 @@ Ortam:
   STATE_FILE    ./.home.json (uuid + mqtt kimliği)  — add-on'da /data/home.json
   INSTALL_TYPE  os | container | core | dev
 İlke: config gelmeden hiçbir state yayınlanmaz; yalnız expose listesindekiler çıkar; attributes'tan kayıt defterinde olanlar atılır.
+0.7.1: HA'dan silinen varlık (ör. kaldırılan eklentinin update.* öğesi) önbellekten ve güncelleme listesinden düşer.
 0.7.0: SİSTEM GÜNCELLEMELERİ — HA'nın update.* öğeleri (Core, OS, Supervisor, eklentiler, HACS, cihaz yazılımı)
        açığa çıkarma listesinden BAĞIMSIZ olarak j8b/<uuid>/updates (retained) konusuna yayınlanır; cmd
        {domain:j8b, service:update_install, entity_id:update.*, backup} ile kurulum başlatılır (yetki bulutta: admin+).
@@ -33,7 +34,7 @@ except Exception:  # pragma: no cover
 import aiohttp
 import paho.mqtt.client as mqtt
 
-AGENT_VERSION = "0.7.0"
+AGENT_VERSION = "0.7.1"
 START_TS = time.time()
 log = logging.getLogger("j8b")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -589,7 +590,11 @@ class Agent:
     async def on_ha_event(self, ev):
         if ev.get("event_type") != "state_changed": return
         d = ev.get("data", {}); eid = d.get("entity_id"); new = d.get("new_state"); old = d.get("old_state") or self._states.get(eid)
-        if new is None: return
+        if new is None:                                    # varlik HA'dan SILINDI (eklenti kaldirildi vb.)
+            # 0.7.1: eskiden yalniz return ediyordu → silinen oge _states'te kalip guncelleme listesinde yasiyordu
+            self._states.pop(eid, None)
+            if eid.startswith("update."): self.schedule_updates()
+            return
         self._states[eid] = new
         if eid.startswith("update."): self.schedule_updates()
         if self.exposed(eid): self.publish_state(eid, new)

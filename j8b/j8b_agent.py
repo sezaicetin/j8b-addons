@@ -11,6 +11,10 @@ Ortam:
   STATE_FILE    ./.home.json (uuid + mqtt kimliği)  — add-on'da /data/home.json
   INSTALL_TYPE  os | container | core | dev
 İlke: config gelmeden hiçbir state yayınlanmaz; yalnız expose listesindekiler çıkar; attributes'tan kayıt defterinde olanlar atılır.
+0.9.0: İNTERNETSİZ ÇALIŞMA — yerel sunucu :8126 (bulutla aynı uçlar: ev, cihazlar, odalar, sahneler, düzen, komut,
+       sahne çalıştır, panel/me, panel/pin). İstek HMAC ile imzalanır (anahtar = sha256(token); token ağa çıkmaz).
+       Config (+ 'local' paketi) /data/config_cache.json'a yazılır: internet yokken yeniden başlasa da kurallar ve
+       yerel erişim çalışır. Kayıt defteri HA bağlanınca buluttan BAĞIMSIZ kurulur. status.local = {ips, port}.
 0.8.0: KAYIT DÜZENLEME — cmd {domain:j8b, service:registry, entity_id, name?, area_id?, new_area?, icon?, hidden?}
        Home Assistant'ın KENDİ kayıt defterine yazılır (config/entity_registry/update; yeni oda: area_registry/create).
        Tek doğru kaynak HA kalır: j8b paneli, HA arayüzü, telefon ve duvar paneli aynı adı/odayı görür. Yalnız bu 4 alan;
@@ -39,7 +43,7 @@ except Exception:  # pragma: no cover
 import aiohttp
 import paho.mqtt.client as mqtt
 
-AGENT_VERSION = "0.8.0"
+AGENT_VERSION = "0.9.0"
 START_TS = time.time()
 log = logging.getLogger("j8b")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -183,6 +187,307 @@ def wmo_to_state(code, is_day):
     if code in (96, 99): return "lightning-rainy"
     return "exceptional"
 
+
+# ---------------------------------------------------------------- 0.9.0 İNTERNETSİZ ÇALIŞMA (yerel sunucu)
+# Bulut config'i içinde 'local' paketi gelir (api/kamber/models/yerel.php): oturum/panel anahtarlarının sha256 özeti,
+# kapsam, rol, panel PIN'i (sccrypt), sahneler, ev düzeni. Paket /data/config_cache.json'a yazılır → internet yokken
+# ajan yeniden başlasa bile yerel sunucu ve otomasyonlar çalışır.
+# İstemci isteği imzalar (token AĞA ÇIKMAZ):
+#   X-J8B-Kid   = sha256(token)[:16]          X-J8B-Ts = unix saniye          X-J8B-Nonce = rastgele (tek kullanım)
+#   X-J8B-Sig   = HMAC-SHA256(anahtar = sha256(token) hex metni, "METHOD\nYOL?SORGU\nTS\nNONCE\nsha256(gövde)")
+# Uç adları ve yanıt zarfı bulutla AYNI ({status,data,error}); uygulama yalnız taban adresi değiştirir.
+import hashlib, hmac, base64, zlib, re, secrets, socket
+from aiohttp import web
+
+LOCAL_PORT   = int(os.environ.get("J8B_LOCAL_PORT") or 8126)
+CONFIG_CACHE = os.path.join(os.path.dirname(STATE_FILE) or ".", "config_cache.json")
+ROLE_RANK    = {"guest": 1, "member": 2, "admin": 3, "owner": 4}
+# bulut beyaz listesiyle AYNI (api/kamber/models/commands.php $allowed / $data_keys)
+ALLOWED = {
+    "switch": ["turn_on", "turn_off", "toggle"], "light": ["turn_on", "turn_off", "toggle"], "input_boolean": ["turn_on", "turn_off", "toggle"],
+    "fan": ["turn_on", "turn_off", "toggle", "set_percentage", "set_preset_mode", "oscillate"],
+    "cover": ["open_cover", "close_cover", "stop_cover", "set_cover_position", "set_cover_tilt_position"], "lock": ["lock", "unlock"],
+    "climate": ["set_temperature", "set_hvac_mode", "set_fan_mode", "set_preset_mode", "turn_on", "turn_off"],
+    "media_player": ["turn_on", "turn_off", "media_play", "media_pause", "media_play_pause", "media_stop", "media_next_track",
+                     "media_previous_track", "volume_set", "volume_mute", "volume_up", "volume_down", "select_source"],
+    "humidifier": ["turn_on", "turn_off", "set_humidity"], "scene": ["turn_on"], "script": ["turn_on"], "button": ["press"],
+}
+DATA_KEYS = {
+    "light": ["brightness", "brightness_pct", "color_temp_kelvin", "rgb_color", "hs_color", "transition", "effect"],
+    "fan": ["percentage", "preset_mode", "oscillating"], "cover": ["position", "tilt_position"],
+    "climate": ["temperature", "target_temp_high", "target_temp_low", "hvac_mode", "fan_mode", "preset_mode"],
+    "media_player": ["volume_level", "is_volume_muted", "source"], "humidifier": ["humidity"], "lock": ["code"],
+}
+
+# --- sccrypt 1.1 çözücü (kamber/server/3dparty/sccrypt/1.1) — panel PIN'i bulutta sccrypt::create_password ile saklanır
+_SC_TAB  = ["akv8=HS;", "bly9*IT:", "cmz0-JU#", "dn1!AKV_", "eo2+BLY}", "fp3%CMZ{", "gr4&DN<]", "hs5/EO>[", "it6(FP.$", "ju7)GR,"]
+_SC_FULL = "abcdefghijklmnoprstuvyzqwxABCDEFGHIJKLMNOPRSTUVYZQWX=0123456789/"
+
+def sccrypt_decrypt(text, password):
+    text = (text or "").replace("\n", "")
+    if len(text) < 4: return None
+    t = ""
+    for ch in text:
+        for i, row in enumerate(_SC_TAB):
+            if ch in row: t += str(i); break
+    pw = str(password)
+    if t[-10:] != str(zlib.crc32(pw.encode()) & 0xffffffff).rjust(10, "0"): return None
+    t = t[:-10]
+    if len(t) < 4: return None
+    key = [int(c) for c in pw]; rkey = int(t[-2:]); cc = (len(t) - 2) / 2
+    out = []; pos = 0; kc = len(key); i = 0
+    while i < cc:
+        if kc >= len(key): kc = 0
+        ind = int(t[pos:pos + 2] or 0) - key[kc] - rkey; pos += 2
+        if 0 <= ind < len(_SC_FULL): out.append(_SC_FULL[ind])
+        kc += 1; i += 1
+    s = re.sub(r"[^A-Za-z0-9+/]", "", "".join(out))
+    try: return base64.b64decode(s + "=" * (-len(s) % 4)).decode("utf-8", "replace")
+    except Exception: return None
+
+def sccrypt_check_password(current, password):
+    return sccrypt_decrypt(current, 1579) == password
+
+def yerel_ipler():
+    """Bu cihazın yerel IPv4 adresleri (add-on host_network: true → evin ağı). İnternet gerekmez (UDP connect paket göndermez)."""
+    ips = []
+    for hedef in ("10.255.255.255", "192.168.255.255", "172.31.255.255"):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect((hedef, 1)); ip = s.getsockname()[0]; s.close()
+            if ip and not ip.startswith("127.") and ip not in ips: ips.append(ip)
+        except Exception: pass
+    return ips
+
+def _ozel(ip):
+    p = [int(x) for x in ip.split(".")] if re.match(r"^\d+\.\d+\.\d+\.\d+$", ip or "") else []
+    return bool(p) and (p[0] == 10 or (p[0] == 172 and 16 <= p[1] <= 31) or (p[0] == 192 and p[1] == 168))
+
+
+class Yerel:
+    """Evdeki yerel sunucu. Ajanın HA bağlantısını ve kural motorunu kullanır; buluta HİÇ ihtiyaç duymaz."""
+    def __init__(self, agent):
+        self.a = agent; self.pkt = {}; self.keys = {}; self.nonces = {}; self.cmds = {}; self.pin_fail = {}; self.runner = None
+        self.ips = []; self.ok_say = 0; self.red_say = 0
+
+    def yukle(self, pkt):
+        self.pkt = pkt if isinstance(pkt, dict) else {}
+        self.keys = {k.get("kid"): k for k in (self.pkt.get("keys") or []) if isinstance(k, dict) and k.get("kid") and k.get("key")}
+        log.info("Yerel paket: %d anahtar, %d sahne", len(self.keys), len(self.pkt.get("scenes") or []))
+
+    async def baslat(self):
+        app = web.Application(client_max_size=64 * 1024, middlewares=[self._zarf])
+        r = app.router
+        r.add_get("/v1/local/ping", self.ping)
+        r.add_get("/v1/homes/{u}", self.ev); r.add_get("/v1/homes/{u}/entities", self.varliklar); r.add_get("/v1/homes/{u}/areas", self.alanlar)
+        r.add_get("/v1/homes/{u}/scenes", self.sahneler); r.add_get("/v1/homes/{u}/layout", self.duzen)
+        r.add_post("/v1/homes/{u}/command", self.komut); r.add_post("/v1/homes/{u}/scenes/run", self.sahne_calistir)
+        r.add_get("/v1/commands/{rid}", self.komut_durum)
+        r.add_get("/v1/panel/me", self.panel_me); r.add_post("/v1/panel/pin", self.panel_pin)
+        self.runner = web.AppRunner(app, access_log=None); await self.runner.setup()
+        await web.TCPSite(self.runner, "0.0.0.0", LOCAL_PORT, reuse_address=True).start()
+        self.ips = [ip for ip in yerel_ipler() if _ozel(ip)]
+        log.info("Yerel sunucu açık: %s (internetsiz çalışma)", ", ".join("%s:%d" % (ip, LOCAL_PORT) for ip in self.ips) or ("0.0.0.0:%d" % LOCAL_PORT))
+
+    async def durdur(self):
+        if self.runner: await self.runner.cleanup()
+
+    # --- zarf / hata
+    @staticmethod
+    def _ok(data): return web.json_response({"status": True, "data": data, "error": None, "meta": {"version": "v1", "local": True}})
+    @staticmethod
+    def _hata(code, msg, http=400, **ek):
+        return web.json_response({"status": False, "data": None, "error": dict({"code": code, "message": msg}, **ek), "meta": {"version": "v1", "local": True}}, status=http)
+
+    @web.middleware
+    async def _zarf(self, req, handler):
+        try:
+            return await handler(req)
+        except web.HTTPNotFound:
+            return self._hata("LOCAL_UNAVAILABLE", "Bu işlem internet bağlantısı gerektirir.", 503)
+        except web.HTTPException as e:
+            return self._hata("HTTP_%d" % e.status, e.reason, e.status)
+        except _Red as e:
+            return self._hata(e.code, e.msg, e.http, **e.ek)
+        except Exception as e:
+            log.warning("yerel istek hatası %s: %s", req.path, e)
+            return self._hata("LOCAL_ERROR", str(e)[:200], 500)
+
+    # --- kimlik: imza doğrulama
+    async def kim(self, req):
+        kid = req.headers.get("X-J8B-Kid", ""); ts = req.headers.get("X-J8B-Ts", ""); nonce = req.headers.get("X-J8B-Nonce", ""); sig = req.headers.get("X-J8B-Sig", "")
+        k = self.keys.get(kid)
+        if not k or not ts.isdigit() or not (8 <= len(nonce) <= 64) or len(sig) != 64:
+            self.red_say += 1; raise _Red("AUTH_INVALID", "Yerel bağlantı için kimlik tanınmadı. İnternet gelince uygulama anahtarı tazeler.", 401)
+        if abs(time.time() - int(ts)) > 600: raise _Red("AUTH_CLOCK", "Cihaz saati evdeki sunucudan çok farklı.", 401)
+        if k.get("exp") and int(k["exp"]) < time.time(): raise _Red("AUTH_EXPIRED", "Oturum süresi dolmuş.", 401)
+        body = await req.read()
+        msg = "\n".join([req.method, req.path_qs, ts, nonce, hashlib.sha256(body).hexdigest()]).encode()
+        if not hmac.compare_digest(hmac.new(k["key"].encode(), msg, hashlib.sha256).hexdigest(), sig.lower()):
+            self.red_say += 1; raise _Red("AUTH_INVALID", "İmza doğrulanamadı.", 401)
+        now = time.time()
+        if nonce in self.nonces: raise _Red("AUTH_REPLAY", "Bu istek zaten işlendi.", 401)
+        self.nonces[nonce] = now
+        if len(self.nonces) > 5000: self.nonces = {n: t for n, t in self.nonces.items() if now - t < 900}
+        self.ok_say += 1
+        return k, (json.loads(body) if body else {})
+
+    def ev_kontrol(self, req, k, min_rol="guest"):
+        u = req.match_info.get("u", "")
+        if u != self.a.uuid: raise _Red("HOME_NOT_FOUND", "Ev bulunamadi.", 404)
+        if ROLE_RANK.get(k.get("role"), 0) < ROLE_RANK[min_rol]: raise _Red("HOME_NOT_FOUND", "Ev bulunamadi.", 404)
+
+    @staticmethod
+    def kapsam_ok(k, domain, area):
+        sc = k.get("scope") or None
+        if not sc: return True
+        if domain in (sc.get("deny") or []): return False
+        if sc.get("areas") and domain != "weather" and (area or "") not in sc["areas"]: return False
+        return True
+
+    def pin_kapisi(self, k, domainler, pin):
+        pd = set(k.get("pin_domains") or [])
+        if k.get("t") != "panel" or not pd or not (pd & set(domainler)): return
+        if not pin: raise _Red("PIN_REQUIRED", "Bu cihaz icin PIN gerekli.", 403)
+        self.pin_dogrula(k, pin)
+
+    def pin_dogrula(self, k, pin):
+        if not k.get("pin"): raise _Red("PIN_NOT_SET", "Bu panelde PIN tanimli degil.", 409)
+        f = self.pin_fail.get(k["kid"], [0, 0])
+        if f[1] > time.time(): raise _Red("PIN_LOCKED", "Cok fazla yanlis deneme. Biraz sonra tekrar dene.", 423)
+        pin = str(pin).strip()
+        if re.match(r"^[0-9]{4,8}$", pin) and sccrypt_check_password(k["pin"], pin):
+            self.pin_fail.pop(k["kid"], None); return
+        f[0] += 1
+        if f[0] >= 5: f = [0, time.time() + 300]
+        self.pin_fail[k["kid"]] = f
+        raise _Red("PIN_WRONG", "PIN yanlis.", 403, left=max(0, 5 - f[0]))
+
+    # --- veri
+    def satir(self, eid):
+        r = self.a.registry.get(eid)
+        if not r or r.get("disabled"): return None
+        acik = self.a.exposed(eid); st = self.a._states.get(eid) if acik else None
+        at = {k: v for k, v in ((st or {}).get("attributes") or {}).items() if k not in STRIP_ATTR} if st else None
+        return {"entity_id": eid, "domain": r["domain"], "device_class": r.get("device_class") or None, "name": r.get("name") or eid,
+                "device_id": r.get("device_id") or None, "area_id": r.get("area_id") or None, "unit": r.get("unit") or None,
+                "supported_features": int(r.get("supported_features") or 0), "icon": r.get("icon") or None, "exposed": acik, "hidden": bool(r.get("hidden")),
+                "state": (st or {}).get("state"), "attributes": at,
+                "last_changed": (st or {}).get("last_changed"), "last_updated": (st or {}).get("last_updated")}
+
+    def sahne_kapsamda(self, k, s):
+        for a in s.get("actions") or []:
+            eid = a.get("entity_id") if isinstance(a, dict) else None
+            if not eid: continue
+            r = self.a.registry.get(eid) or {}
+            if not self.kapsam_ok(k, eid.split(".", 1)[0], r.get("area_id")): return False
+        return True
+
+    # --- uçlar
+    async def ping(self, req):
+        return self._ok({"home": self.a.uuid, "agent": AGENT_VERSION, "ha": self.a.ha_up, "keys": len(self.keys) > 0, "ts": int(time.time())})
+
+    async def ev(self, req):
+        k, _ = await self.kim(req); self.ev_kontrol(req, k)
+        h = self.pkt.get("home") or {}
+        return self._ok({"uuid": self.a.uuid, "name": h.get("name") or self.a.st.get("name") or "", "timezone": h.get("timezone") or "", "energy_price": 0,
+                         "energy": None, "role": k.get("role") if k.get("t") == "user" else "member", "online": True, "local": True,
+                         "ha_state": "up" if self.a.ha_up else "down", "versions": {"agent": AGENT_VERSION, "ha": self.a.ha_version}, "counts": {}, "events": [], "sys_updates": None})
+
+    async def varliklar(self, req):
+        k, _ = await self.kim(req); self.ev_kontrol(req, k)
+        q = req.query; out = []
+        for eid in sorted(self.a.registry, key=lambda x: (x.split(".", 1)[0], (self.a.registry[x].get("name") or "").lower())):
+            r = self.satir(eid)
+            if not r: continue
+            if q.get("exposed") == "1" and not r["exposed"]: continue
+            if q.get("exposed") == "0" and r["exposed"]: continue
+            if q.get("domain") and r["domain"] != q["domain"]: continue
+            if q.get("area") and (r["area_id"] or "") != q["area"]: continue
+            if not self.kapsam_ok(k, r["domain"], r["area_id"]): continue
+            out.append(r)
+        return self._ok(out)
+
+    async def alanlar(self, req):
+        k, _ = await self.kim(req); self.ev_kontrol(req, k)
+        sc = (k.get("scope") or {}).get("areas") or []
+        l = [a for a in (self.a.areas or []) if not sc or a.get("area_id") in sc]
+        return self._ok(sorted(l, key=lambda a: (a.get("name") or "").lower()))
+
+    async def sahneler(self, req):
+        k, _ = await self.kim(req); self.ev_kontrol(req, k)
+        return self._ok([s for s in (self.pkt.get("scenes") or []) if self.sahne_kapsamda(k, s)])
+
+    async def duzen(self, req):
+        k, _ = await self.kim(req); self.ev_kontrol(req, k)
+        d = dict(self.pkt.get("layout") or {"rooms": [], "devices": {}, "favorites": []}); d["updated_at"] = None
+        return self._ok(d)
+
+    def kayit(self, ok, err):
+        rid = "L-" + secrets.token_hex(12)
+        self.cmds[rid] = {"request_id": rid, "status": "acked" if ok else "failed", "result": err, "local": True, "ts": int(time.time())}
+        if len(self.cmds) > 300:
+            for x in sorted(self.cmds, key=lambda r: self.cmds[r]["ts"])[:100]: self.cmds.pop(x, None)
+        return rid
+
+    async def komut(self, req):
+        k, b = await self.kim(req); self.ev_kontrol(req, k, "member")
+        eid = str(b.get("entity_id") or ""); svc = str(b.get("service") or ""); data = b.get("data") if isinstance(b.get("data"), dict) else {}
+        m = re.match(r"^([a-z_]+)\.[a-z0-9_]+$", eid)
+        if not m: raise _Red("ENTITY_INVALID", "entity_id bicimi gecersiz.")
+        dom = m.group(1)
+        if dom not in ALLOWED: raise _Red("DOMAIN_UNSUPPORTED", "Bu cihaz turu henuz komut almiyor: " + dom)
+        if svc not in ALLOWED[dom]: raise _Red("SERVICE_INVALID", "Gecersiz servis: " + svc)
+        r = self.a.registry.get(eid)
+        if not r or r.get("disabled") or not self.a.exposed(eid): raise _Red("ENTITY_NOT_FOUND", "Cihaz bulunamadi ya da aciga cikarilmamis.", 404)
+        if not self.kapsam_ok(k, dom, r.get("area_id")): raise _Red("OUT_OF_SCOPE", "Bu cihaz yetkin disinda.", 403)
+        self.pin_kapisi(k, [dom], b.get("pin"))
+        temiz = {x: data[x] for x in DATA_KEYS.get(dom, []) if x in data}
+        ok, err = True, None
+        try: await asyncio.wait_for(self.a.call_action({"entity_id": eid, "service": svc, "data": temiz}), 10)
+        except Exception as e: ok, err = False, (str(e) or e.__class__.__name__)[:200]
+        rid = self.kayit(ok, err)
+        log.info("yerel komut %s %s → %s %s", eid, svc, "ok" if ok else "HATA", err or "")
+        return self._ok({"request_id": rid, "status": "acked" if ok else "failed", "error": err})
+
+    async def sahne_calistir(self, req):
+        k, b = await self.kim(req); self.ev_kontrol(req, k, "member")
+        sid = int(b.get("id") or 0); s = next((x for x in (self.pkt.get("scenes") or []) if int(x.get("id") or 0) == sid), None)
+        if not s: raise _Red("SCENE_NOT_FOUND", "Sahne bulunamadi.", 404)
+        if not self.sahne_kapsamda(k, s): raise _Red("OUT_OF_SCOPE", "Bu sahne yetkin disindaki bir cihaza dokunuyor.", 403)
+        acts = [a for a in (s.get("actions") or []) if isinstance(a, dict) and a.get("entity_id")]
+        self.pin_kapisi(k, [a["entity_id"].split(".", 1)[0] for a in acts], b.get("pin"))
+        for a in acts:
+            if not self.a.exposed(a["entity_id"]): raise _Red("SCENE_STALE", "Cihaz aciga cikarilmamis: " + a["entity_id"], 409)
+        errs = await self.a.run_actions(acts)
+        rid = self.kayit(not errs, "; ".join(errs)[:200] or None)
+        return self._ok({"request_id": rid, "status": "acked" if not errs else "failed", "error": "; ".join(errs)[:200] or None})
+
+    async def komut_durum(self, req):
+        await self.kim(req)
+        r = self.cmds.get(req.match_info["rid"])
+        if not r: raise _Red("COMMAND_NOT_FOUND", "Komut bulunamadi.", 404)
+        return self._ok(r)
+
+    async def panel_me(self, req):
+        k, _ = await self.kim(req)
+        if k.get("t") != "panel": raise _Red("PANEL_ONLY", "Yalniz duvar paneli.", 403)
+        p = (self.pkt.get("panels") or {}).get(str(k.get("id"))) or {"id": k.get("id"), "name": "", "pin_set": bool(k.get("pin"))}
+        h = self.pkt.get("home") or {}
+        return self._ok({"panel": p, "home": {"uuid": self.a.uuid, "name": h.get("name") or "", "online": True, "timezone": h.get("timezone") or ""},
+                         "sensitive_domains": k.get("pin_domains") or [], "local": True})
+
+    async def panel_pin(self, req):
+        k, b = await self.kim(req)
+        if k.get("t") != "panel": raise _Red("PANEL_ONLY", "Yalniz duvar paneli.", 403)
+        self.pin_dogrula(k, b.get("pin"))
+        return self._ok({"ok": True})
+
+
+class _Red(Exception):
+    def __init__(self, code, msg, http=400, **ek):
+        super().__init__(msg); self.code = code; self.msg = msg; self.http = http; self.ek = ek
+
+
 class Agent:
     def __init__(self, st):
         self.st = st; self.uuid = st["uuid"]; self.root = "j8b/" + self.uuid
@@ -197,6 +502,7 @@ class Agent:
         self.ha_drops = 0; self.mq_drops = 0; self.mq_connected = False; self._mq_seen = False; self.last_drop = ""
         # 0.7.0: sistem güncellemeleri
         self.dev_info = {}; self.ent_platform = {}; self._upd_sig = None; self._upd_timer = None; self.install_tasks = {}
+        self.areas = []; self.yerel = Yerel(self)                                                         # 0.9.0 internetsiz çalışma
         m = st["mqtt"]
         self.mq = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=m["user"], protocol=mqtt.MQTTv311, clean_session=True)
         self.mq.username_pw_set(m["user"], m["pass"])
@@ -227,6 +533,7 @@ class Agent:
         self.loop.call_soon_threadsafe(self.q.put_nowait, ("msg", (msg.topic, msg.payload)))
 
     def pub(self, sub, obj, qos=1, retain=False):
+        if not self.mq_connected: return              # 0.9.0: buluttan kopukken yerel iş sürer; yayın bağlanınca yeniden yapılır
         self.mq.publish(self.root + "/" + sub, json.dumps(obj, ensure_ascii=False, separators=(",", ":")), qos=qos, retain=retain)
 
     # --- durum / kayıt defteri
@@ -234,7 +541,8 @@ class Agent:
         return {"online": online, "agent": AGENT_VERSION, "ha": self.ha_version, "haos": HAOS_VERSION, "install": INSTALL, "ts": int(time.time()),
                 "ha_state": self.ha_state, "ha_down_since": self.ha_down_since,
                 "uptime": int(time.time() - START_TS), "host_uptime": _host_uptime(), "mem": _proc_meminfo(),
-                "ha_drops": self.ha_drops, "mq_drops": self.mq_drops, "last_drop": self.last_drop}
+                "ha_drops": self.ha_drops, "mq_drops": self.mq_drops, "last_drop": self.last_drop,
+                "local": {"ips": self.yerel.ips, "port": LOCAL_PORT}}
 
     def publish_status(self, online=True):
         self.pub("status", self.status_payload(online), 1, True)
@@ -296,7 +604,8 @@ class Agent:
             item = {"entity_id": WEATHER_EID, "domain": "weather", "device_class": "", "name": "Hava (j8b)", "device_id": "j8b_cloudless", "area_id": "", "unit": "", "supported_features": 0, "icon": "", "disabled": False, "hidden": False}
             out_ent.append(item); self.registry[WEATHER_EID] = item
             if WEATHER_EID in self._states: states[WEATHER_EID] = self._states[WEATHER_EID]
-        payload = {"areas": [{"area_id": a["area_id"], "name": a.get("name", ""), "icon": a.get("icon") or ""} for a in areas], "devices": out_dev, "entities": out_ent, "ts": int(time.time())}
+        self.areas = [{"area_id": a["area_id"], "name": a.get("name", ""), "icon": a.get("icon") or ""} for a in areas]
+        payload = {"areas": self.areas, "devices": out_dev, "entities": out_ent, "ts": int(time.time())}
         self.pub("registry", payload, 1, True)
         log.info("Kayıt defteri yayınlandı: %d alan, %d cihaz, %d entity", len(areas), len(out_dev), len(out_ent))
         self._states = states
@@ -402,9 +711,16 @@ class Agent:
         log.info("Açığa çıkarılan %d entity'nin durumu yayınlandı", n)
 
     # --- gelen mesajlar
-    async def handle_config(self, payload):
+    async def handle_config(self, payload, onbellekten=False):
         try: cfg = json.loads(payload or b"{}")
         except Exception: cfg = {}
+        if not onbellekten and cfg:                        # 0.9.0: internetsiz yeniden başlamada da kurallar/yerel erişim çalışsın
+            try:
+                tmp = CONFIG_CACHE + ".tmp"
+                with open(tmp, "wb") as f: f.write(payload if isinstance(payload, (bytes, bytearray)) else str(payload).encode())
+                os.chmod(tmp, 0o600); os.replace(tmp, CONFIG_CACHE)
+            except Exception as e: log.warning("config önbelleğe yazılamadı: %s", e)
+        if isinstance(cfg.get("local"), dict): self.yerel.yukle(cfg["local"])
         old = set(self.expose); self.expose = set(cfg.get("expose") or []); self.expose_all = bool(cfg.get("expose_all"))
         self.config_seen = True
         for eid in old - self.expose:                      # artık açık olmayanın retained state'i temizlenir
@@ -416,7 +732,7 @@ class Agent:
         self.sched_fired = {k: v for k, v in self.sched_fired.items() if k in live}
         if any((r.get("trigger") or {}).get("type") in ("time", "sun") for r in self.rules) and self.sched_task is None:
             self.sched_task = asyncio.ensure_future(self.scheduler_loop())
-        log.info("Config alındı: %d entity açık (expose_all=%s), %d otomasyon", len(self.expose), self.expose_all, len(self.rules))
+        log.info("Config %s: %d entity açık (expose_all=%s), %d otomasyon", "önbellekten" if onbellekten else "alındı", len(self.expose), self.expose_all, len(self.rules))
         self.publish_all_exposed()
 
     async def call_action(self, a):
@@ -491,7 +807,7 @@ class Agent:
         if getattr(self, "_reg_h", None): self._reg_h.cancel()
         def _fire():
             self._reg_h = None
-            if self.ha_up and self.mq_connected: asyncio.ensure_future(self.sync_registry())
+            if self.ha_up: asyncio.ensure_future(self.sync_registry())     # 0.9.0: yerel sunucu da güncel ad/oda görsün
         self._reg_h = self.loop.call_later(3, _fire)
 
     # --- M7 kural motoru (evde çalışır; bulut yalnız tanımı gönderir)
@@ -660,6 +976,12 @@ class Agent:
         self.loop = asyncio.get_event_loop()
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None)) as session:
             self.session = session
+            try:                                           # 0.9.0: son bilinen config (internet yokken de kurallar + yerel anahtarlar)
+                with open(CONFIG_CACHE, "rb") as f: await self.handle_config(f.read(), onbellekten=True)
+            except FileNotFoundError: pass
+            except Exception as e: log.warning("config önbelleği okunamadı: %s", e)
+            try: await self.yerel.baslat()
+            except Exception as e: log.error("Yerel sunucu açılamadı (port %d): %s — internetsiz çalışma kapalı", LOCAL_PORT, e)
             m = self.st["mqtt"]
             self.mq.connect_async(m["host"], int(m["port"]), keepalive=60); self.mq.loop_start()
             ha_task = asyncio.create_task(self.ha_loop())
@@ -667,6 +989,8 @@ class Agent:
                 await self.msg_loop(stop)
             finally:
                 ha_task.cancel()
+                try: await self.yerel.durdur()
+                except Exception: pass
                 for t in (self.weather_task, self.sched_task):
                     if t: t.cancel()
 
@@ -692,8 +1016,8 @@ class Agent:
                 if self.lat is not None and self.weather_task is None:
                     self.weather_task = asyncio.create_task(self.weather_loop(self.session))
                 self.set_ha(True); backoff = 2
-                if self.mq_connected:                              # HA'da kesinti sırasında değişen olabilir
-                    await self.sync_registry(); self.publish_all_exposed()
+                await self.sync_registry()                         # 0.9.0: bulut olmasa da (yerel sunucu için) kayıt defteri kurulur
+                if self.mq_connected: self.publish_all_exposed()   # HA'da kesinti sırasında değişen olabilir
                 await reader                                       # HA kapanınca istisna fırlatır
             except asyncio.CancelledError:
                 raise

@@ -11,6 +11,10 @@ Ortam:
   STATE_FILE    ./.home.json (uuid + mqtt kimliği)  — add-on'da /data/home.json
   INSTALL_TYPE  os | container | core | dev
 İlke: config gelmeden hiçbir state yayınlanmaz; yalnız expose listesindekiler çıkar; attributes'tan kayıt defterinde olanlar atılır.
+0.8.0: KAYIT DÜZENLEME — cmd {domain:j8b, service:registry, entity_id, name?, area_id?, new_area?, icon?, hidden?}
+       Home Assistant'ın KENDİ kayıt defterine yazılır (config/entity_registry/update; yeni oda: area_registry/create).
+       Tek doğru kaynak HA kalır: j8b paneli, HA arayüzü, telefon ve duvar paneli aynı adı/odayı görür. Yalnız bu 4 alan;
+       silme/devre dışı bırakma YOK. HA tarafında yapılan kayıt değişiklikleri de (registry_updated olayları) buluta yansır.
 0.7.2: güncelleme öğesine 'installable' (HA update.install'ı destekliyor mu); HACS öğeleri entity platform'una göre 'hacs'.
 0.7.1: HA'dan silinen varlık (ör. kaldırılan eklentinin update.* öğesi) önbellekten ve güncelleme listesinden düşer.
 0.7.0: SİSTEM GÜNCELLEMELERİ — HA'nın update.* öğeleri (Core, OS, Supervisor, eklentiler, HACS, cihaz yazılımı)
@@ -35,7 +39,7 @@ except Exception:  # pragma: no cover
 import aiohttp
 import paho.mqtt.client as mqtt
 
-AGENT_VERSION = "0.7.2"
+AGENT_VERSION = "0.8.0"
 START_TS = time.time()
 log = logging.getLogger("j8b")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -307,11 +311,11 @@ class Agent:
         if eid == "update.home_assistant_operating_system_update": return "os"
         if eid == "update.home_assistant_supervisor_update": return "supervisor"
         plat = self.ent_platform.get(eid, "")                  # 0.7.2: Meross LAN gibi HACS ogeleri cihaza bagli degil → platform'a bak
-        if plat == "hacs": return "hacs"
+        if plat in ("hacs", "marketplace"): return "hacs"          # HACS yeni surumde "marketplace" kimligiyle kaydediyor
         if plat == "hassio": return "addon"
         dev = self.dev_info.get((self.registry.get(eid) or {}).get("device_id") or "", {})
         if dev.get("integration") == "hassio": return "addon"
-        if dev.get("integration") == "hacs": return "hacs"
+        if dev.get("integration") in ("hacs", "marketplace"): return "hacs"
         return "device"
 
     def updates_payload(self):
@@ -442,6 +446,8 @@ class Agent:
             c = json.loads(payload)
             if c.get("domain") == "j8b" and c.get("service") == "update_install":   # 0.7.0 sistem güncellemesi
                 await self.install_update(c); ok = True
+            elif c.get("domain") == "j8b" and c.get("service") == "registry":       # 0.8.0 ad/oda/simge/gizle
+                await self.registry_edit(c); ok = True
             elif isinstance(c.get("actions"), list):                 # M7: sahne — çoklu eylem, tek ack
                 errs = await self.run_actions(c["actions"]); ok = not errs; err = "; ".join(errs)[:200] or None
             else:
@@ -450,6 +456,43 @@ class Agent:
             err = str(e)[:200]
         self.pub("ack/" + rid, {"ok": ok, "error": err, "ts": int(time.time())}, 1, False)
         log.info("cmd %s → %s %s", rid[:8], "ok" if ok else "HATA", err or "")
+
+    # --- 0.8.0 kayıt düzenleme: HA'nın kendi kayıt defterine yazılır (tek doğru kaynak HA)
+    async def registry_edit(self, c):
+        if not self.ha_up or self.ha is None:
+            raise RuntimeError("Home Assistant şu an yanıt vermiyor (yeniden başlıyor olabilir)")
+        eid = str(c.get("entity_id") or "")
+        if eid == WEATHER_EID:
+            raise ValueError("j8b Hava sanal bir cihaz; Home Assistant kayıt defterinde yok")
+        if eid not in self.ent_platform:
+            # benzersiz kimliği (unique_id) olmayan varlıklar HA kayıt defterinde değildir → HA da düzenletmez
+            raise ValueError("Bu cihaz Home Assistant'ta düzenlenemiyor (benzersiz kimliği yok); adını entegrasyonu belirliyor")
+        msg = {"type": "config/entity_registry/update", "entity_id": eid}
+        yeni = str(c.get("new_area") or "").strip()[:50]
+        if yeni:                                                   # aynı adlı oda varsa onu kullan, yoksa oluştur
+            alanlar = await self.ha.call({"type": "config/area_registry/list"})
+            var = [a for a in alanlar if str(a.get("name", "")).strip().casefold() == yeni.casefold()]
+            msg["area_id"] = var[0]["area_id"] if var else (await self.ha.call({"type": "config/area_registry/create", "name": yeni}))["area_id"]
+        elif "area_id" in c:
+            msg["area_id"] = str(c["area_id"]) or None              # boş → cihazın odasını miras al
+        if "name" in c:
+            msg["name"] = str(c["name"]).strip()[:100] or None      # boş → entegrasyonun verdiği özgün ad
+        if "icon" in c:
+            msg["icon"] = str(c["icon"]).strip()[:60] or None
+        if "hidden" in c:
+            msg["hidden_by"] = "user" if c["hidden"] else None
+        if len(msg) == 2:
+            raise ValueError("Değiştirilecek alan yok")
+        await self.ha.call(msg)
+        await self.sync_registry()                                 # bulut hemen görsün (olayı beklemeden)
+
+    def schedule_registry(self):
+        """HA'da kayıt değişti (ad/oda/yeni cihaz): 3 sn toparla, tek kez yeniden yayınla."""
+        if getattr(self, "_reg_h", None): self._reg_h.cancel()
+        def _fire():
+            self._reg_h = None
+            if self.ha_up and self.mq_connected: asyncio.ensure_future(self.sync_registry())
+        self._reg_h = self.loop.call_later(3, _fire)
 
     # --- M7 kural motoru (evde çalışır; bulut yalnız tanımı gönderir)
     def _num(self, v):
@@ -593,7 +636,10 @@ class Agent:
                 log.warning("zamanlayıcı hatası: %s", e)
             await asyncio.sleep(20)
 
+    REG_OLAY = ("entity_registry_updated", "area_registry_updated", "device_registry_updated")
     async def on_ha_event(self, ev):
+        if ev.get("event_type") in self.REG_OLAY:            # 0.8.0: HA arayüzünde ad/oda değişti → buluta yansısın
+            self.schedule_registry(); return
         if ev.get("event_type") != "state_changed": return
         d = ev.get("data", {}); eid = d.get("entity_id"); new = d.get("new_state"); old = d.get("old_state") or self._states.get(eid)
         if new is None:                                    # varlik HA'dan SILINDI (eklenti kaldirildi vb.)
@@ -633,6 +679,9 @@ class Agent:
                 self.ha_version = await self.ha.connect()
                 reader = asyncio.create_task(self.ha.reader())
                 await self.ha.call({"type": "subscribe_events", "event_type": "state_changed"})
+                for olay in self.REG_OLAY:                         # 0.8.0: kayıt değişiklikleri (yetki: yönetici token'ı)
+                    try: await self.ha.call({"type": "subscribe_events", "event_type": olay})
+                    except Exception as e: log.warning("%s aboneliği alınamadı: %s", olay, e)
                 try:                                               # HA'nın saat dilimi → otomasyon saat koşulları
                     cfg = await self.ha.call({"type": "get_config"}); tzname = (cfg or {}).get("time_zone") or ""
                     self.tz = ZoneInfo(tzname) if (tzname and ZoneInfo) else None

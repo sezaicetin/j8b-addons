@@ -12,6 +12,14 @@ Connects the Home Assistant in your home to the **j8b** app (web + mobile). Your
 ## Works without internet (0.9.0)
 If your internet connection drops, the j8b app and wall panel connect directly to this add-on over your home Wi-Fi (port 8126, local network only) and keep controlling your devices; automations keep running at home. Requests are signed — your login token never travels on the local network. Nothing is opened to the internet.
 
+## Live updates on the local network (0.10.0)
+The wall panel and the app see device changes instantly over the same local connection (no more polling every few seconds), with or without internet.
+
+## Safer and more resilient (0.10.1)
+- If the cloud temporarily rejects the add-on's login, the add-on no longer deletes its pairing and stops. It keeps retrying every few minutes and reconnects on its own; local control and automations keep working meanwhile.
+- Commands from the cloud are limited to the same device actions as the app (on/off, brightness, lock, cover…); other Home Assistant services cannot be called through j8b.
+- A command older than one minute (for example, one that waited while Home Assistant was busy) is not executed.
+
 ## Privacy
 Only the current state of the devices you **expose**, your home's online status and the commands you send reach the cloud. Sensor history, cameras, automations and credentials stay at home. Details: https://j8b.net/en/privacy
 
@@ -28,6 +36,14 @@ Evindeki Home Assistant'ı **j8b** uygulamasına (web + mobil) bağlar. Ev dış
 
 ## İnternetsiz çalışma (0.9.0)
 İnternet kesilirse j8b uygulaması ve duvar paneli evdeki Wi-Fi üzerinden doğrudan bu eklentiye bağlanır (port 8126, yalnız yerel ağ) ve cihazlarını kontrol etmeye devam eder; otomasyonlar evde çalışmayı sürdürür. İstekler imzalıdır, oturum anahtarın yerel ağda dolaşmaz. İnternete hiçbir port açılmaz.
+
+## Yerel ağda anlık güncelleme (0.10.0)
+Duvar paneli ve uygulama, cihazdaki değişikliği aynı yerel bağlantı üzerinden anında görür (birkaç saniyede bir sorma biter); internet olsa da olmasa da.
+
+## Daha güvenli ve dayanıklı (0.10.1)
+- Bulut eklentinin girişini geçici olarak reddederse eklenti artık eşleşmesini silip durmaz; birkaç dakikada bir yeniden dener ve kendiliğinden bağlanır. Bu sürede yerel kontrol ve otomasyonlar çalışmaya devam eder.
+- Buluttan gelen komutlar uygulamadaki cihaz işlemleriyle sınırlıdır (aç/kapa, parlaklık, kilit, perde…); j8b üzerinden başka Home Assistant servisleri çağrılamaz.
+- Bir dakikadan eski bir komut (örneğin Home Assistant meşgulken bekleyen) çalıştırılmaz.
 
 ## Gizlilik
 Buluta yalnız **açığa çıkardığın** cihazların anlık durumu, evin çevrimiçi bilgisi ve verdiğin komutlar gider. Sensör geçmişi, kamera, otomasyonlar, kimlik bilgileri evde kalır. Ayrıntı: https://j8b.net/guvenlik

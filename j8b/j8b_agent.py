@@ -43,7 +43,7 @@ except Exception:  # pragma: no cover
 import aiohttp
 import paho.mqtt.client as mqtt
 
-AGENT_VERSION = "0.9.0"
+AGENT_VERSION = "0.10.1"
 START_TS = time.time()
 log = logging.getLogger("j8b")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -268,10 +268,15 @@ class Yerel:
     def __init__(self, agent):
         self.a = agent; self.pkt = {}; self.keys = {}; self.nonces = {}; self.cmds = {}; self.pin_fail = {}; self.runner = None
         self.ips = []; self.ok_say = 0; self.red_say = 0
+        self.akislar = []   # 0.10.0: açık canlı akışlar (SSE) [{k, q}]
 
     def yukle(self, pkt):
         self.pkt = pkt if isinstance(pkt, dict) else {}
         self.keys = {k.get("kid"): k for k in (self.pkt.get("keys") or []) if isinstance(k, dict) and k.get("kid") and k.get("key")}
+        for a in list(self.akislar):                        # iptal edilen oturum/panel: açık akışı da kapanır
+            yeni = self.keys.get(a["k"].get("kid"))
+            if not yeni or yeni.get("key") != a["k"].get("key"): self._kapat(a)
+            else: a["k"] = yeni                             # kapsam/rol değiştiyse süzgeç hemen güncel
         log.info("Yerel paket: %d anahtar, %d sahne", len(self.keys), len(self.pkt.get("scenes") or []))
 
     async def baslat(self):
@@ -283,6 +288,7 @@ class Yerel:
         r.add_post("/v1/homes/{u}/command", self.komut); r.add_post("/v1/homes/{u}/scenes/run", self.sahne_calistir)
         r.add_get("/v1/commands/{rid}", self.komut_durum)
         r.add_get("/v1/panel/me", self.panel_me); r.add_post("/v1/panel/pin", self.panel_pin)
+        r.add_get("/v1/homes/{u}/events", self.olaylar)    # 0.10.0: canlı durum (SSE)
         self.runner = web.AppRunner(app, access_log=None); await self.runner.setup()
         await web.TCPSite(self.runner, "0.0.0.0", LOCAL_PORT, reuse_address=True).start()
         self.ips = [ip for ip in yerel_ipler() if _ozel(ip)]
@@ -483,6 +489,59 @@ class Yerel:
         return self._ok({"ok": True})
 
 
+    # --- 0.10.0 CANLI DURUM (SSE): duvar paneli/telefon yerel ağda HA olayını ANINDA görür (yoklama yok, internet gerekmez).
+    #   Kimlik diğer uçlarla aynı imza (GET, boş gövde). Kapsam süzgeci kapsam_ok — /entities ile AYNI kural.
+    #   Satır biçimi satir() = /entities satırı; istemci listeyi yerinde yamar. Yavaş istemci beklenmez: kuyruğu dolarsa
+    #   akışı kapanır, yeniden bağlanınca tam liste çeker.
+    MAX_AKIS = 20
+
+    @staticmethod
+    def _olay(ad, d): return ("event: %s\ndata: %s\n\n" % (ad, json.dumps(d, ensure_ascii=False, separators=(",", ":")))).encode()
+
+    def _kapat(self, a):
+        q = a["q"]
+        while not q.empty():
+            try: q.get_nowait()
+            except Exception: break
+        q.put_nowait(None)
+
+    def _koy(self, a, b):
+        try: a["q"].put_nowait(b)
+        except asyncio.QueueFull: self._kapat(a)
+
+    def yayinla(self, eid):
+        if not self.akislar: return
+        r = self.satir(eid)
+        if not r or not r["exposed"]: return
+        b = self._olay("state", r)
+        for a in list(self.akislar):
+            if self.kapsam_ok(a["k"], r["domain"], r["area_id"]): self._koy(a, b)
+
+    def herkese(self, ad, d):
+        if not self.akislar: return
+        b = self._olay(ad, d)
+        for a in list(self.akislar): self._koy(a, b)
+
+    async def olaylar(self, req):
+        k, _ = await self.kim(req); self.ev_kontrol(req, k)
+        if len(self.akislar) >= self.MAX_AKIS: raise _Red("LIVE_BUSY", "Canli baglanti siniri dolu.", 503)
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store"})
+        await resp.prepare(req)
+        a = {"k": k, "q": asyncio.Queue(maxsize=256)}; self.akislar.append(a)
+        try:
+            await resp.write(b"retry: 3000\n" + self._olay("hello", {"home": self.a.uuid, "local": True, "ha_state": "up" if self.a.ha_up else "down"}))
+            while True:
+                try: p = await asyncio.wait_for(a["q"].get(), 20)
+                except asyncio.TimeoutError: p = b": ping\n\n"
+                if p is None: break
+                if a["k"].get("exp") and int(a["k"]["exp"]) < time.time(): break
+                await resp.write(p)
+        except (ConnectionResetError, ConnectionError, RuntimeError): pass
+        finally:
+            if a in self.akislar: self.akislar.remove(a)
+        return resp
+
+
 class _Red(Exception):
     def __init__(self, code, msg, http=400, **ek):
         super().__init__(msg); self.code = code; self.msg = msg; self.http = http; self.ek = ek
@@ -516,10 +575,19 @@ class Agent:
         if failed is None: failed = (int(rc) != 0) if isinstance(rc, int) else False
         if failed:
             self.auth_fail = getattr(self, "auth_fail", 0) + 1
-            log.warning("MQTT reddetti (rc=%s) %d/3", rc, self.auth_fail)
-            if self.auth_fail >= 3:
+            log.warning("MQTT reddetti (rc=%s) %d", rc, self.auth_fail)
+            if self.auth_fail == 3:
+                # 0.10.1: eşleşme dosyası SİLİNMEZ. 2026-12-10'da bulut broker'ı kimlikleri geçici olarak kaybetti; eski sürüm
+                # 3 retten sonra dosyayı silip durdu, ev elle yeniden eşleştirilmek zorunda kaldı. Artık seyrek denenir
+                # (1-10 dk): bulut düzelince kendiliğinden bağlanır; yerel mod ve otomasyonlar bu sürede çalışmaya devam eder.
+                try: c.reconnect_delay_set(min_delay=60, max_delay=600)
+                except Exception: pass
                 self.loop.call_soon_threadsafe(self.q.put_nowait, ("revoked", str(rc)))
             return
+        if getattr(self, "auth_fail", 0) >= 3:
+            try: c.reconnect_delay_set(min_delay=1, max_delay=120)
+            except Exception: pass
+            log.info("MQTT kimliği yeniden kabul edildi")
         self.auth_fail = 0
         if self._mq_seen: self.mq_drops += 1
         self._mq_seen = True
@@ -553,6 +621,7 @@ class Agent:
         if not up and self.ha_up:
             self.ha_drops += 1; self.last_drop = ("ha: " + why)[:120]
         self.ha_up = up; self.ha_state = "up" if up else "down"
+        self.yerel.herkese("status", {"online": True, "ha_state": self.ha_state})
         self.ha_down_since = None if up else (self.ha_down_since or int(time.time()))
         if self.mq_connected: self.publish_status(True)
 
@@ -607,6 +676,7 @@ class Agent:
         self.areas = [{"area_id": a["area_id"], "name": a.get("name", ""), "icon": a.get("icon") or ""} for a in areas]
         payload = {"areas": self.areas, "devices": out_dev, "entities": out_ent, "ts": int(time.time())}
         self.pub("registry", payload, 1, True)
+        self.yerel.herkese("refetch", {"why": "registry"})
         log.info("Kayıt defteri yayınlandı: %d alan, %d cihaz, %d entity", len(areas), len(out_dev), len(out_ent))
         self._states = states
         self.publish_updates(force=True)
@@ -720,7 +790,9 @@ class Agent:
                 with open(tmp, "wb") as f: f.write(payload if isinstance(payload, (bytes, bytearray)) else str(payload).encode())
                 os.chmod(tmp, 0o600); os.replace(tmp, CONFIG_CACHE)
             except Exception as e: log.warning("config önbelleğe yazılamadı: %s", e)
-        if isinstance(cfg.get("local"), dict): self.yerel.yukle(cfg["local"])
+        if isinstance(cfg.get("local"), dict):
+            self.yerel.yukle(cfg["local"])
+            if not onbellekten: self.yerel.herkese("refetch", {"why": "config"})   # düzen/sahne/panel ekranı değişti
         old = set(self.expose); self.expose = set(cfg.get("expose") or []); self.expose_all = bool(cfg.get("expose_all"))
         self.config_seen = True
         for eid in old - self.expose:                      # artık açık olmayanın retained state'i temizlenir
@@ -742,7 +814,14 @@ class Agent:
             raise RuntimeError("Home Assistant şu an yanıt vermiyor (yeniden başlıyor olabilir)")
         if not self.exposed(eid): raise PermissionError("entity açığa çıkarılmamış: " + eid)
         if a.get("domain") and a["domain"] != domain: raise ValueError("domain uyuşmuyor")
-        await self.ha.call({"type": "call_service", "domain": domain, "service": a["service"], "service_data": a.get("data") or {}, "target": {"entity_id": eid}})
+        # 0.10.1: bulut yolunda da AYNI beyaz liste (önceden yalnız yerel yolda vardı). Bulut ya da broker ele geçse bile
+        # HA'da shell_command / hassio / homeassistant gibi servisler çağrılamaz; veri yalnız izinli anahtarlarla geçer.
+        svc = str(a.get("service") or "")
+        if domain not in ALLOWED: raise PermissionError("bu cihaz türü komut almıyor: " + domain)
+        if svc not in ALLOWED[domain]: raise PermissionError("geçersiz servis: " + svc)
+        data = a.get("data") if isinstance(a.get("data"), dict) else {}
+        data = {k: data[k] for k in DATA_KEYS.get(domain, []) if k in data}
+        await self.ha.call({"type": "call_service", "domain": domain, "service": svc, "service_data": data, "target": {"entity_id": eid}})
 
     async def run_actions(self, actions):
         """Sahne/otomasyon eylemleri sırayla; hatalar toplanır, kalanlar yine denenir. Döner: hata listesi."""
@@ -760,6 +839,10 @@ class Agent:
         rid = topic.rsplit("/", 1)[-1]; ok = False; err = None
         try:
             c = json.loads(payload)
+            # 0.10.1: bayat komut çalıştırılmaz (bulut 15 sn'de "zaman aşımı" der; HA takılınca kuyrukta bekleyen bir
+            # "kilidi aç" dakikalar sonra çalışmasın). Saat farkı payı 60 sn.
+            yas = time.time() - float(c.get("ts") or 0)
+            if c.get("ts") and yas > 60: raise TimeoutError("komut bayat (%d sn önce gönderildi), çalıştırılmadı" % int(yas))
             if c.get("domain") == "j8b" and c.get("service") == "update_install":   # 0.7.0 sistem güncellemesi
                 await self.install_update(c); ok = True
             elif c.get("domain") == "j8b" and c.get("service") == "registry":       # 0.8.0 ad/oda/simge/gizle
@@ -896,7 +979,7 @@ class Agent:
                 new = {"entity_id": WEATHER_EID, "state": state, "attributes": {"temperature": cur.get("temperature_2m"), "apparent_temperature": cur.get("apparent_temperature"), "humidity": cur.get("relative_humidity_2m"), "precipitation": cur.get("precipitation"), "rain": cur.get("rain"), "wind_speed": cur.get("wind_speed_10m"), "weather_code": cur.get("weather_code"), "is_day": cur.get("is_day"), "temperature_unit": "°C", "wind_speed_unit": "km/h", "precipitation_unit": "mm", "forecast": fc, "attribution": "Open-Meteo.com", "observed": cur.get("time")},
                        "last_changed": now_iso if (not old or old.get("state") != state) else old.get("last_changed", now_iso), "last_updated": now_iso}
                 self._states[WEATHER_EID] = new
-                if self.exposed(WEATHER_EID): self.publish_state(WEATHER_EID, new)
+                if self.exposed(WEATHER_EID): self.publish_state(WEATHER_EID, new); self.yerel.yayinla(WEATHER_EID)
                 if self.rules: self.eval_rules(WEATHER_EID, old, new)
                 log.info("Hava: %s %.1f°C yağış %.2f mm (Open-Meteo)", state, float(cur.get("temperature_2m") or 0), float(cur.get("precipitation") or 0))
             except asyncio.CancelledError:
@@ -965,7 +1048,8 @@ class Agent:
             return
         self._states[eid] = new
         if eid.startswith("update."): self.schedule_updates()
-        if self.exposed(eid): self.publish_state(eid, new)
+        if self.exposed(eid):
+            self.publish_state(eid, new); self.yerel.yayinla(eid)
         if self.rules: self.eval_rules(eid, old, new)
 
     # --- ana döngü (0.6.0): BULUT ÖNCE ve HA'dan BAĞIMSIZ
@@ -1039,10 +1123,9 @@ class Agent:
             except asyncio.TimeoutError:
                 kind, data = None, None
             if kind == "revoked":
-                log.error("Ev bulutta silinmiş ya da kimliği iptal edilmiş (%s). Eşleşme dosyası kaldırıldı; j8b uygulamasından yeni kod alıp Yapılandırma'ya yazın.", data)
-                try: os.remove(STATE_FILE)
-                except Exception: pass
-                raise SystemExit(4)
+                log.error("Bulut bağlantı kimliğini reddediyor (%s). Seyrek denenmeye devam ediliyor; yerel mod ve otomasyonlar çalışıyor. "
+                          "Sorun sürerse j8b uygulamasında Ev ayarları → Yeniden eşleştirme kodu ile yeni kod alıp Yapılandırma'daki pair_code alanına yazın.", data)
+                continue
             try:
                 if kind == "connected":
                     self.mq_connected = True

@@ -11,6 +11,8 @@ Ortam:
   STATE_FILE    ./.home.json (uuid + mqtt kimliği)  — add-on'da /data/home.json
   INSTALL_TYPE  os | container | core | dev
 İlke: config gelmeden hiçbir state yayınlanmaz; yalnız expose listesindekiler çıkar; attributes'tan kayıt defterinde olanlar atılır.
+0.10.2: YEREL YANIT İMZASI — her yerel yanıt (X-J8B-RSig) ve canlı akış olayı (id: SIRA.İMZA) isteği imzalayan anahtarla
+       imzalanır; PIN ağda şifreli (pin_x). Aynı ağdaki sahte cihaz panel ayarını PIN'siz açtıramaz, sahte durum gösteremez.
 0.9.0: İNTERNETSİZ ÇALIŞMA — yerel sunucu :8126 (bulutla aynı uçlar: ev, cihazlar, odalar, sahneler, düzen, komut,
        sahne çalıştır, panel/me, panel/pin). İstek HMAC ile imzalanır (anahtar = sha256(token); token ağa çıkmaz).
        Config (+ 'local' paketi) /data/config_cache.json'a yazılır: internet yokken yeniden başlasa da kurallar ve
@@ -43,7 +45,7 @@ except Exception:  # pragma: no cover
 import aiohttp
 import paho.mqtt.client as mqtt
 
-AGENT_VERSION = "0.10.1"
+AGENT_VERSION = "0.10.2"
 START_TS = time.time()
 log = logging.getLogger("j8b")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -200,6 +202,7 @@ import hashlib, hmac, base64, zlib, re, secrets, socket
 from aiohttp import web
 
 LOCAL_PORT   = int(os.environ.get("J8B_LOCAL_PORT") or 8126)
+MQ_SINIR     = 4 * 1024 * 1024   # broker message_size_limit (scripts/mosquitto_kur.sh) ile aynı
 CONFIG_CACHE = os.path.join(os.path.dirname(STATE_FILE) or ".", "config_cache.json")
 ROLE_RANK    = {"guest": 1, "member": 2, "admin": 3, "owner": 4}
 # bulut beyaz listesiyle AYNI (api/kamber/models/commands.php $allowed / $data_keys)
@@ -263,6 +266,18 @@ def _ozel(ip):
     return bool(p) and (p[0] == 10 or (p[0] == 172 and 16 <= p[1] <= 31) or (p[0] == 192 and p[1] == 168))
 
 
+def pin_coz(key, nonce, x):
+    """0.10.2: PIN ağda düz gitmez. pin_x = hex(PIN XOR HMAC(anahtar, "pin|NONCE")) — NONCE isteğinki (tek kullanım),
+    gövde zaten imzalı. Çözülemezse boş döner → PIN_REQUIRED/PIN_WRONG."""
+    try:
+        b = bytes.fromhex(str(x))
+        if not 1 <= len(b) <= 16: return ""
+        ks = hmac.new(key.encode(), ("pin|" + nonce).encode(), hashlib.sha256).digest()
+        return bytes(c ^ ks[i] for i, c in enumerate(b)).decode("ascii")
+    except Exception:
+        return ""
+
+
 class Yerel:
     """Evdeki yerel sunucu. Ajanın HA bağlantısını ve kural motorunu kullanır; buluta HİÇ ihtiyaç duymaz."""
     def __init__(self, agent):
@@ -307,16 +322,30 @@ class Yerel:
     @web.middleware
     async def _zarf(self, req, handler):
         try:
-            return await handler(req)
+            r = await handler(req)
         except web.HTTPNotFound:
-            return self._hata("LOCAL_UNAVAILABLE", "Bu işlem internet bağlantısı gerektirir.", 503)
+            r = self._hata("LOCAL_UNAVAILABLE", "Bu işlem internet bağlantısı gerektirir.", 503)
         except web.HTTPException as e:
-            return self._hata("HTTP_%d" % e.status, e.reason, e.status)
+            r = self._hata("HTTP_%d" % e.status, e.reason, e.status)
         except _Red as e:
-            return self._hata(e.code, e.msg, e.http, **e.ek)
+            r = self._hata(e.code, e.msg, e.http, **e.ek)
         except Exception as e:
             log.warning("yerel istek hatası %s: %s", req.path, e)
-            return self._hata("LOCAL_ERROR", str(e)[:200], 500)
+            r = self._hata("LOCAL_ERROR", str(e)[:200], 500)
+        return self._imzala(req, r)
+
+    # 0.10.2: YANIT İMZASI. İstemci yalnız bu imzayı taşıyan yanıta güvenir → aynı ağdaki sahte bir cihaz
+    # (ARP/DHCP ile adresi kapan) panel ayarlarını PIN'siz açtıramaz, sahte durum/başarı gösteremez.
+    #   X-J8B-RSig = HMAC(anahtar, "resp\nNONCE\nHTTP_KODU\nsha256(gövde)") — anahtar isteği imzalayanınki, NONCE isteğinki.
+    # Kimlik doğrulanamadan dönen hatalar (AUTH_INVALID, LOCAL_UNAVAILABLE…) imzasız kalır; istemci bunları "yerel yok" sayar.
+    @staticmethod
+    def _imzala(req, r):
+        kn = req.get("j8b")
+        if kn and type(r) is web.Response:
+            k, nonce = kn
+            msg = "resp\n%s\n%d\n%s" % (nonce, r.status, hashlib.sha256(r.body or b"").hexdigest())
+            r.headers["X-J8B-RSig"] = hmac.new(k["key"].encode(), msg.encode(), hashlib.sha256).hexdigest()
+        return r
 
     # --- kimlik: imza doğrulama
     async def kim(self, req):
@@ -335,7 +364,10 @@ class Yerel:
         self.nonces[nonce] = now
         if len(self.nonces) > 5000: self.nonces = {n: t for n, t in self.nonces.items() if now - t < 900}
         self.ok_say += 1
-        return k, (json.loads(body) if body else {})
+        req["j8b"] = (k, nonce)
+        b = json.loads(body) if body else {}
+        if isinstance(b, dict) and "pin_x" in b: b["pin"] = pin_coz(k["key"], nonce, b.pop("pin_x"))
+        return k, b
 
     def ev_kontrol(self, req, k, min_rol="guest"):
         u = req.match_info.get("u", "")
@@ -496,7 +528,16 @@ class Yerel:
     MAX_AKIS = 20
 
     @staticmethod
-    def _olay(ad, d): return ("event: %s\ndata: %s\n\n" % (ad, json.dumps(d, ensure_ascii=False, separators=(",", ":")))).encode()
+    def _olay(ad, d): return (ad, json.dumps(d, ensure_ascii=False, separators=(",", ":")))
+
+    @staticmethod
+    def _sse(a, ol):
+        """0.10.2: her olay akışa özel sıra + imza taşır: id: SIRA.HMAC(anahtar, "sse\nNONCE\nSIRA\nOLAY\nVERI").
+        İstemci imzasız/yanlış/sırası geri giden olayda akışı bırakır (sahte cihaz durum uyduramaz, eski olayı tekrar oynatamaz)."""
+        a["sira"] += 1; ad, veri = ol
+        m = "sse\n%s\n%d\n%s\n%s" % (a["nonce"], a["sira"], ad, veri)
+        sig = hmac.new(a["k"]["key"].encode(), m.encode(), hashlib.sha256).hexdigest()
+        return ("id: %d.%s\nevent: %s\ndata: %s\n\n" % (a["sira"], sig, ad, veri)).encode()
 
     def _kapat(self, a):
         q = a["q"]
@@ -527,15 +568,15 @@ class Yerel:
         if len(self.akislar) >= self.MAX_AKIS: raise _Red("LIVE_BUSY", "Canli baglanti siniri dolu.", 503)
         resp = web.StreamResponse(headers={"Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store"})
         await resp.prepare(req)
-        a = {"k": k, "q": asyncio.Queue(maxsize=256)}; self.akislar.append(a)
+        a = {"k": k, "q": asyncio.Queue(maxsize=256), "nonce": req["j8b"][1], "sira": 0}; self.akislar.append(a)
         try:
-            await resp.write(b"retry: 3000\n" + self._olay("hello", {"home": self.a.uuid, "local": True, "ha_state": "up" if self.a.ha_up else "down"}))
+            await resp.write(b"retry: 3000\n" + self._sse(a, self._olay("hello", {"home": self.a.uuid, "local": True, "ha_state": "up" if self.a.ha_up else "down"})))
             while True:
                 try: p = await asyncio.wait_for(a["q"].get(), 20)
                 except asyncio.TimeoutError: p = b": ping\n\n"
                 if p is None: break
                 if a["k"].get("exp") and int(a["k"]["exp"]) < time.time(): break
-                await resp.write(p)
+                await resp.write(p if isinstance(p, bytes) else self._sse(a, p))
         except (ConnectionResetError, ConnectionError, RuntimeError): pass
         finally:
             if a in self.akislar: self.akislar.remove(a)
@@ -602,7 +643,10 @@ class Agent:
 
     def pub(self, sub, obj, qos=1, retain=False):
         if not self.mq_connected: return              # 0.9.0: buluttan kopukken yerel iş sürer; yayın bağlanınca yeniden yapılır
-        self.mq.publish(self.root + "/" + sub, json.dumps(obj, ensure_ascii=False, separators=(",", ":")), qos=qos, retain=retain)
+        yuk = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+        if len(yuk) > MQ_SINIR:                       # 0.10.2: broker sınırını aşan ileti SESSİZCE düşer → en azından günlükte görünsün
+            log.error("%s iletisi %d KB, broker sınırı %d KB: buluta ULAŞMAZ (çok fazla cihaz/varlık?)", sub, len(yuk) // 1024, MQ_SINIR // 1024)
+        self.mq.publish(self.root + "/" + sub, yuk, qos=qos, retain=retain)
 
     # --- durum / kayıt defteri
     def status_payload(self, online=True):

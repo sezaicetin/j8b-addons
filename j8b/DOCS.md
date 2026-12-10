@@ -20,6 +20,9 @@ The wall panel and the app see device changes instantly over the same local conn
 - Commands from the cloud are limited to the same device actions as the app (on/off, brightness, lock, cover…); other Home Assistant services cannot be called through j8b.
 - A command older than one minute (for example, one that waited while Home Assistant was busy) is not executed.
 
+## Signed local replies (0.10.2)
+On the local network the app and the wall panel now accept only replies signed by this add-on. Another device on the same Wi-Fi cannot pretend to be your home to show fake device states or open the panel settings without the PIN. The panel PIN no longer travels in plain text.
+
 ## Privacy
 Only the current state of the devices you **expose**, your home's online status and the commands you send reach the cloud. Sensor history, cameras, automations and credentials stay at home. Details: https://j8b.net/en/privacy
 
@@ -44,6 +47,9 @@ Duvar paneli ve uygulama, cihazdaki değişikliği aynı yerel bağlantı üzeri
 - Bulut eklentinin girişini geçici olarak reddederse eklenti artık eşleşmesini silip durmaz; birkaç dakikada bir yeniden dener ve kendiliğinden bağlanır. Bu sürede yerel kontrol ve otomasyonlar çalışmaya devam eder.
 - Buluttan gelen komutlar uygulamadaki cihaz işlemleriyle sınırlıdır (aç/kapa, parlaklık, kilit, perde…); j8b üzerinden başka Home Assistant servisleri çağrılamaz.
 - Bir dakikadan eski bir komut (örneğin Home Assistant meşgulken bekleyen) çalıştırılmaz.
+
+## İmzalı yerel yanıtlar (0.10.2)
+Yerel ağda uygulama ve duvar paneli artık yalnız bu eklentinin imzaladığı yanıtları kabul eder. Aynı Wi-Fi'daki başka bir cihaz kendini eviniz gibi gösterip sahte cihaz durumu gösteremez ya da panel ayarlarını PIN'siz açtıramaz. Panel PIN'i ağda düz metin olarak gitmez.
 
 ## Gizlilik
 Buluta yalnız **açığa çıkardığın** cihazların anlık durumu, evin çevrimiçi bilgisi ve verdiğin komutlar gider. Sensör geçmişi, kamera, otomasyonlar, kimlik bilgileri evde kalır. Ayrıntı: https://j8b.net/guvenlik

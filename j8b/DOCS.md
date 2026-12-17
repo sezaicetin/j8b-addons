@@ -23,8 +23,8 @@ The wall panel and the app see device changes instantly over the same local conn
 ## Signed local replies (0.10.2)
 On the local network the app and the wall panel now accept only replies signed by this add-on. Another device on the same Wi-Fi cannot pretend to be your home to show fake device states or open the panel settings without the PIN. The panel PIN no longer travels in plain text.
 
-## TV remote (0.11.0)
-For an LG webOS TV added to Home Assistant (LG webOS TV integration), the j8b app shows a full remote: arrows, OK, Back, Home, channel up/down and channel number. Volume, mute, play/pause and input selection work with any TV or media player. To turn the TV **on** from j8b, Home Assistant needs the LG TV "turn on" automation (Wake on LAN).
+## TV remote (0.11.0 · turn on 0.12.0)
+For an LG webOS TV added to Home Assistant (LG webOS TV integration), the j8b app shows a full remote: arrows, OK, Back, Home, channel up/down and channel number. Volume, mute, play/pause and input selection work with any TV or media player. Turning the TV **on** (0.12.0) needs no setup: while the TV is on, the add-on finds it on your network and learns its network (MAC) address; after that j8b wakes it with Wake on LAN. Turn the TV on once with its own remote after installing. On the TV, the "Turn on via Wi-Fi" / "Mobile TV On" setting must be enabled.
 
 ## Privacy
 Only the current state of the devices you **expose**, your home's online status and the commands you send reach the cloud. Sensor history, cameras, automations and credentials stay at home. Details: https://j8b.net/en/privacy
@@ -54,8 +54,8 @@ Duvar paneli ve uygulama, cihazdaki değişikliği aynı yerel bağlantı üzeri
 ## İmzalı yerel yanıtlar (0.10.2)
 Yerel ağda uygulama ve duvar paneli artık yalnız bu eklentinin imzaladığı yanıtları kabul eder. Aynı Wi-Fi'daki başka bir cihaz kendini eviniz gibi gösterip sahte cihaz durumu gösteremez ya da panel ayarlarını PIN'siz açtıramaz. Panel PIN'i ağda düz metin olarak gitmez.
 
-## TV kumandası (0.11.0)
-Home Assistant'a eklenmiş LG webOS TV'lerde (LG webOS TV entegrasyonu) j8b uygulaması tam kumanda gösterir: yön tuşları, OK, Geri, Ana ekran, kanal +/− ve kanal numarası. Ses, sessiz, oynat/duraklat ve kaynak seçimi her TV ve medya oynatıcıda çalışır. TV'yi j8b'den **açmak** için Home Assistant'ta LG TV'nin "açılma isteği" otomasyonu (Wake on LAN) kurulu olmalı.
+## TV kumandası (0.11.0 · açma 0.12.0)
+Home Assistant'a eklenmiş LG webOS TV'lerde (LG webOS TV entegrasyonu) j8b uygulaması tam kumanda gösterir: yön tuşları, OK, Geri, Ana ekran, kanal +/− ve kanal numarası. Ses, sessiz, oynat/duraklat ve kaynak seçimi her TV ve medya oynatıcıda çalışır. TV'yi **açmak** (0.12.0) kurulum gerektirmez: TV açıkken eklenti onu ağda bulur ve ağ (MAC) adresini öğrenir; sonra j8b TV'yi Wake on LAN ile uyandırır. Kurulumdan sonra TV'yi bir kez kendi kumandasıyla açman yeterli. TV'de "Wi-Fi ile aç" / "Mobil ile TV'yi aç" ayarı açık olmalı.
 
 ## Gizlilik
 Buluta yalnız **açığa çıkardığın** cihazların anlık durumu, evin çevrimiçi bilgisi ve verdiğin komutlar gider. Sensör geçmişi, kamera, otomasyonlar, kimlik bilgileri evde kalır. Ayrıntı: https://j8b.net/guvenlik

@@ -11,6 +11,11 @@ Ortam:
   STATE_FILE    ./.home.json (uuid + mqtt kimliği)  — add-on'da /data/home.json
   INSTALL_TYPE  os | container | core | dev
 İlke: config gelmeden hiçbir state yayınlanmaz; yalnız expose listesindekiler çıkar; attributes'tan kayıt defterinde olanlar atılır.
+0.12.0: TV'Yİ AÇMA (Wake on LAN) — HA'da otomasyon KURMADAN. LG webOS TV (webostv) açıkken ajan ağda SSDP ile LG TV'leri arar
+       (urn:lge-com:service:webos-second-screen:1), yanıt veren TV'yi HA kayıt defterindeki unique_id (= TV'nin uuid'i)
+       ile eşleştirir, MAC'ini ağ komşu tablosundan (/proc/net/arp; eklenti host_network'te) öğrenip /data/j8b_tv.json'a
+       yazar. media_player.turn_on gelince sihirli paketi ajan gönderir, sonra HA'nın turn_on'unu da dener (kurulu WoL
+       otomasyonu varsa o da çalışır; "desteklemiyor" hatası yutulur). MAC biliniyorsa öznitelik j8b_wol=true.
 0.11.0: TV KUMANDASI — LG webOS TV (HA webostv platformu) için media_player'a iki servis: "button" (yön/OK/geri/ana ekran/
        kanal/renk/rakam tuşları → webostv.button) ve "play_media" (YALNIZ media_content_type=channel, kanal numarası).
        Başka platformdaki media_player'da reddedilir. webostv öğelerinin durumuna a.j8b_kumanda="webostv" eklenir (istemci
@@ -49,7 +54,7 @@ except Exception:  # pragma: no cover
 import aiohttp
 import paho.mqtt.client as mqtt
 
-AGENT_VERSION = "0.11.0"
+AGENT_VERSION = "0.12.0"
 START_TS = time.time()
 log = logging.getLogger("j8b")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -214,6 +219,74 @@ MQ_SINIR     = 4 * 1024 * 1024   # broker message_size_limit (scripts/mosquitto_
 CONFIG_CACHE = os.path.join(os.path.dirname(STATE_FILE) or ".", "config_cache.json")
 ROLE_RANK    = {"guest": 1, "member": 2, "admin": 3, "owner": 4}
 # bulut beyaz listesiyle AYNI (api/kamber/models/commands.php $allowed / $data_keys)
+# ---- 0.12.0 TV'yi açma: SSDP ile LG TV bul → ARP'tan MAC → Wake on LAN
+TV_FILE = os.environ.get("J8B_TV_FILE") or ("/data/j8b_tv.json" if os.path.isdir("/data") else os.path.join(os.path.dirname(os.path.abspath(__file__)), ".j8b_tv.json"))
+ARP_FILE = os.environ.get("J8B_ARP_FILE") or "/proc/net/arp"
+LG_ST = "urn:lge-com:service:webos-second-screen:1"
+MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
+
+def tv_oku():
+    try:
+        with open(TV_FILE) as f: d = json.load(f)
+        return {k: v for k, v in d.items() if isinstance(v, dict) and MAC_RE.match(str(v.get("mac", "")))}
+    except Exception: return {}
+
+def ssdp_ara(st=LG_ST, bekle=3.0):
+    """SSDP M-SEARCH → {ip: uuid}. Engelleyici; executor'da çalıştırılır."""
+    out = {}
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    try:
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2); s.settimeout(0.5)
+        msg = ('M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 2\r\nST: %s\r\n\r\n' % st).encode()
+        for _ in range(2): s.sendto(msg, ("239.255.255.250", 1900))
+        son = time.time() + bekle
+        while time.time() < son:
+            try: veri, adr = s.recvfrom(4096)
+            except socket.timeout: continue
+            u = ssdp_uuid(veri.decode("utf-8", "replace"))
+            if u: out[adr[0]] = u
+    finally: s.close()
+    return out
+
+def ssdp_uuid(yanit):
+    """SSDP yanıtından cihaz uuid'i (USN: uuid:XXXX::urn:...) — küçük harf, tiresiz karşılaştırılır."""
+    m = re.search(r"(?im)^usn:\s*uuid:([0-9a-f-]{8,})", yanit)
+    return m.group(1).lower() if m else ""
+
+def arp_mac(ip, yol=None):
+    """Ağ komşu tablosundan ip → MAC ('' bilinmiyor). Linux /proc/net/arp; tamamlanmamış (00:00..) kayıt yok sayılır."""
+    try:
+        with open(yol or ARP_FILE) as f:
+            for satir in f.read().splitlines()[1:]:
+                p = satir.split()
+                if len(p) >= 4 and p[0] == ip:
+                    mac = p[3].lower()
+                    if MAC_RE.match(mac) and mac != "00:00:00:00:00:00": return mac
+    except OSError: pass
+    return ""
+
+def wol_paket(mac):
+    b = bytes.fromhex(mac.replace(":", ""))
+    if len(b) != 6: raise ValueError("geçersiz MAC")
+    return b"\xff" * 6 + b * 16
+
+def wol_gonder(mac, ipler=(), son_ip=""):
+    """Sihirli paket: genel yayın + her yerel /24 yayın adresi + TV'nin son IP'si; 3 kez (Wi-Fi'de paket kaybı olur)."""
+    pk = wol_paket(mac); hedef = {"255.255.255.255"}
+    for ip in ipler or ():
+        q = str(ip).split(".")
+        if len(q) == 4: hedef.add(".".join(q[:3]) + ".255")
+    if son_ip: hedef.add(son_ip)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1); n = 0
+        for _ in range(3):
+            for h in sorted(hedef):
+                try: s.sendto(pk, (h, 9)); n += 1
+                except OSError: pass
+        return n
+    finally: s.close()
+
 ALLOWED = {
     "switch": ["turn_on", "turn_off", "toggle"], "light": ["turn_on", "turn_off", "toggle"], "input_boolean": ["turn_on", "turn_off", "toggle"],
     "fan": ["turn_on", "turn_off", "toggle", "set_percentage", "set_preset_mode", "oscillate"],
@@ -610,6 +683,7 @@ class Agent:
         self.ha_up = False; self.ha_state = "starting"; self.ha_down_since = None
         self.ha_drops = 0; self.mq_drops = 0; self.mq_connected = False; self._mq_seen = False; self.last_drop = ""
         # 0.7.0: sistem güncellemeleri
+        self.ent_uid = {}; self.tv = tv_oku(); self.tv_task = None                                          # 0.12.0 TV'yi açma
         self.dev_info = {}; self.ent_platform = {}; self._upd_sig = None; self._upd_timer = None; self.install_tasks = {}
         self.areas = []; self.yerel = Yerel(self)                                                         # 0.9.0 internetsiz çalışma
         m = st["mqtt"]
@@ -703,9 +777,9 @@ class Agent:
             out_dev.append({"device_id": d["id"], "name": d.get("name_by_user") or d.get("name") or "", "manufacturer": d.get("manufacturer") or "",
                             "model": d.get("model") or "", "area_id": d.get("area_id") or "", "integration": integ,
                             "iot_class": await self.iot_class(integ), "sw_version": d.get("sw_version") or ""})
-        out_ent = []; self.registry = {}; self.ent_platform = {}
+        out_ent = []; self.registry = {}; self.ent_platform = {}; self.ent_uid = {}
         for e in ents:
-            eid = e["entity_id"]; self.ent_platform[eid] = e.get("platform") or ""
+            eid = e["entity_id"]; self.ent_platform[eid] = e.get("platform") or ""; self.ent_uid[eid] = str(e.get("unique_id") or "")
             st = states.get(eid, {}); attr = st.get("attributes", {}) if st else {}
             item = {"entity_id": eid, "domain": eid.split(".", 1)[0], "device_class": e.get("device_class") or e.get("original_device_class") or attr.get("device_class", "") or "",
                     "name": e.get("name") or e.get("original_name") or attr.get("friendly_name", "") or eid, "device_id": e.get("device_id") or "",
@@ -825,7 +899,9 @@ class Agent:
     def attr_disari(self, eid, st):
         """Buluta/yerele giden öznitelikler: kayıt defterindekiler atılır; 0.11.0 webostv TV'ye kumanda işareti eklenir."""
         a = {k: v for k, v in ((st or {}).get("attributes") or {}).items() if k not in STRIP_ATTR}
-        if eid.startswith("media_player.") and self.ent_platform.get(eid) == "webostv": a["j8b_kumanda"] = "webostv"
+        if eid.startswith("media_player.") and self.ent_platform.get(eid) == "webostv":
+            a["j8b_kumanda"] = "webostv"
+            if eid in self.tv: a["j8b_wol"] = True                 # 0.12.0: ajan bu TV'yi kendisi açabilir
         return a
 
     def publish_state(self, eid, st):
@@ -892,7 +968,81 @@ class Agent:
             data = {"media_content_type": "channel", "media_content_id": kanal}
         elif domain == "media_player":
             data = {k: v for k, v in data.items() if k in ("volume_level", "is_volume_muted", "source")}
+            if svc == "turn_on" and self.ent_platform.get(eid) == "webostv":      # 0.12.0: TV'yi ajan uyandırır
+                return await self.tv_ac(eid)
         await self.ha.call({"type": "call_service", "domain": domain, "service": svc, "service_data": data, "target": {"entity_id": eid}})
+
+    # --- 0.12.0 TV'yi açma (Wake on LAN) ---------------------------------------------------------------------------
+    async def tv_ac(self, eid):
+        k = self.tv.get(eid); gonderildi = 0
+        if k:
+            gonderildi = await asyncio.get_running_loop().run_in_executor(None, wol_gonder, k["mac"], list(self.yerel.ips or []), k.get("ip", ""))
+            log.info("TV uyandırma paketi: %s → %s (%d paket)", eid, k["mac"], gonderildi)
+        try:
+            await self.ha.call({"type": "call_service", "domain": "media_player", "service": "turn_on", "service_data": {}, "target": {"entity_id": eid}})
+        except Exception as e:
+            if not gonderildi:
+                raise RuntimeError("TV'yi açmak için j8b'nin TV'yi bir kez açıkken görmesi gerekir: TV'yi kendi kumandasıyla bir kez "
+                                   "açın, birkaç dakika sonra buradan açılır. (" + str(e)[:60] + ")")
+            log.info("HA turn_on desteklemiyor (%s) — uyandırma paketi gönderildi", str(e)[:60])
+
+    async def _tv_gec(self, eid):
+        await asyncio.sleep(15)                                  # TV ağa tam çıksın
+        try: await self.tv_kesif()
+        except Exception as e: log.warning("TV keşfi: %s", e)
+
+    def tv_varliklar(self):
+        return [e for e, p in self.ent_platform.items() if p == "webostv" and e.startswith("media_player.")]
+
+    async def tv_kesif(self):
+        """Açık LG TV'leri SSDP ile bul, HA varlığıyla eşleştir, MAC'i öğren. Döner: öğrenilen/güncellenen varlıklar."""
+        tvler = self.tv_varliklar()
+        if not tvler: return []
+        bulunan = await asyncio.get_running_loop().run_in_executor(None, ssdp_ara)
+        if not bulunan: return []
+        norm = lambda u: re.sub(r"[^0-9a-f]", "", str(u).lower())
+        yeni = []
+        canli = [e for e in tvler if (self._states.get(e) or {}).get("state") not in (None, "off", "unavailable", "unknown", "standby")]
+        for ip, uuid in bulunan.items():
+            eslesen = [e for e in tvler if norm(self.ent_uid.get(e, "")) and norm(self.ent_uid.get(e, "")) == norm(uuid)]
+            if not eslesen and len(bulunan) == 1:
+                # kimlik biçimi uymadı: tek TV varlığı ya da ŞU AN AÇIK tek TV varlığı (yanıt veren TV açık olandır).
+                # Birden fazla aday varsa TAHMİN EDİLMEZ (yanlış TV'ye paket gitmesin).
+                if len(tvler) == 1: eslesen = tvler
+                elif len(canli) == 1: eslesen = canli
+            mac = arp_mac(ip) if eslesen else ""
+            if eslesen and not mac:                               # komşu tablosunda yoksa TV'ye tek UDP paketi → çekirdek ARP sorar
+                try:
+                    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.sendto(b"\0", (ip, 9)); u.close()
+                except OSError: pass
+                await asyncio.sleep(1.5); mac = arp_mac(ip)
+            if not mac: continue
+            for eid in eslesen:
+                eski = self.tv.get(eid) or {}
+                if eski.get("mac") != mac or eski.get("ip") != ip:
+                    self.tv[eid] = {"mac": mac, "ip": ip, "ts": int(time.time())}; yeni.append(eid)
+                    log.info("TV öğrenildi: %s → %s (%s)", eid, mac, ip)
+        if yeni:
+            try:
+                with open(TV_FILE, "w") as f: json.dump(self.tv, f)
+            except OSError as e: log.warning("TV bilgisi yazılamadı: %s", e)
+            for eid in yeni:
+                st = self._states.get(eid)
+                if st and self.exposed(eid): self.publish_state(eid, st); self.yerel.yayinla(eid)
+        return yeni
+
+    async def tv_loop(self):
+        """TV varsa: MAC bilinmiyorsa 5 dk'da bir, biliniyorsa 6 saatte bir (IP/MAC değişmiş olabilir) ara. TV kapalıyken yanıt gelmez, zararsız."""
+        await asyncio.sleep(20)
+        while True:
+            try:
+                tvler = self.tv_varliklar()
+                eksik = [e for e in tvler if e not in self.tv]
+                if tvler: await self.tv_kesif()
+                await asyncio.sleep(300 if eksik or not tvler else 6 * 3600)
+            except asyncio.CancelledError: raise
+            except Exception as e:
+                log.warning("TV keşfi: %s", e); await asyncio.sleep(300)
 
     async def run_actions(self, actions):
         """Sahne/otomasyon eylemleri sırayla; hatalar toplanır, kalanlar yine denenir. Döner: hata listesi."""
@@ -1119,6 +1269,9 @@ class Agent:
             return
         self._states[eid] = new
         if eid.startswith("update."): self.schedule_updates()
+        if (new.get("state") not in ("off", "unavailable", "unknown", "standby") and (old or {}).get("state") in ("off", "unavailable", "standby")
+                and self.ent_platform.get(eid) == "webostv" and eid not in self.tv):
+            asyncio.ensure_future(self._tv_gec(eid))
         if self.exposed(eid):
             self.publish_state(eid, new); self.yerel.yayinla(eid)
         if self.rules: self.eval_rules(eid, old, new)
@@ -1168,6 +1321,7 @@ class Agent:
                     log.info("Saat dilimi: %s · konum: %s", tzname or "sistem", ("%.3f,%.3f" % (self.lat, self.lon)) if self.lat is not None else "yok")
                 except Exception as e:
                     log.warning("Saat dilimi alınamadı (%s); sistem saati kullanılacak", e)
+                if self.tv_task is None: self.tv_task = asyncio.create_task(self.tv_loop())   # 0.12.0
                 if self.lat is not None and self.weather_task is None:
                     self.weather_task = asyncio.create_task(self.weather_loop(self.session))
                 self.set_ha(True); backoff = 2

@@ -11,6 +11,10 @@ Ortam:
   STATE_FILE    ./.home.json (uuid + mqtt kimliği)  — add-on'da /data/home.json
   INSTALL_TYPE  os | container | core | dev
 İlke: config gelmeden hiçbir state yayınlanmaz; yalnız expose listesindekiler çıkar; attributes'tan kayıt defterinde olanlar atılır.
+0.11.0: TV KUMANDASI — LG webOS TV (HA webostv platformu) için media_player'a iki servis: "button" (yön/OK/geri/ana ekran/
+       kanal/renk/rakam tuşları → webostv.button) ve "play_media" (YALNIZ media_content_type=channel, kanal numarası).
+       Başka platformdaki media_player'da reddedilir. webostv öğelerinin durumuna a.j8b_kumanda="webostv" eklenir (istemci
+       kumanda tuşlarını buna göre gösterir; eski ajan bu alanı göndermez → tuşlar görünmez).
 0.10.2: YEREL YANIT İMZASI — her yerel yanıt (X-J8B-RSig) ve canlı akış olayı (id: SIRA.İMZA) isteği imzalayan anahtarla
        imzalanır; PIN ağda şifreli (pin_x). Aynı ağdaki sahte cihaz panel ayarını PIN'siz açtıramaz, sahte durum gösteremez.
 0.9.0: İNTERNETSİZ ÇALIŞMA — yerel sunucu :8126 (bulutla aynı uçlar: ev, cihazlar, odalar, sahneler, düzen, komut,
@@ -45,7 +49,7 @@ except Exception:  # pragma: no cover
 import aiohttp
 import paho.mqtt.client as mqtt
 
-AGENT_VERSION = "0.10.2"
+AGENT_VERSION = "0.11.0"
 START_TS = time.time()
 log = logging.getLogger("j8b")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -65,6 +69,10 @@ STATE_FILE = os.environ.get("STATE_FILE") or ("/data/home.json" if os.path.isdir
 INSTALL    = os.environ.get("INSTALL_TYPE") or ("os" if _SUP else "dev")
 HAOS_VERSION = ""
 STRIP_ATTR = {"friendly_name", "icon", "supported_features", "attribution", "entity_picture"}
+# 0.11.0 TV kumandası: webostv.button'un kabul ettiği tuşlar (aiowebostv). Ses/sessiz ayrı servislerle (volume_*) gider.
+WEBOS_TUS = {"UP", "DOWN", "LEFT", "RIGHT", "ENTER", "BACK", "HOME", "MENU", "EXIT", "INFO", "DASH", "ASTERISK", "CC",
+             "CHANNELUP", "CHANNELDOWN", "RED", "GREEN", "YELLOW", "BLUE", "PLAY", "PAUSE"} | {"NUMBER%d" % i for i in range(10)}
+KANAL_RE = r"^[0-9]{1,4}(-[0-9]{1,3})?$"
 
 
 # ---------------------------------------------------------------- teşhis (0.6.0)
@@ -212,14 +220,15 @@ ALLOWED = {
     "cover": ["open_cover", "close_cover", "stop_cover", "set_cover_position", "set_cover_tilt_position"], "lock": ["lock", "unlock"],
     "climate": ["set_temperature", "set_hvac_mode", "set_fan_mode", "set_preset_mode", "turn_on", "turn_off"],
     "media_player": ["turn_on", "turn_off", "media_play", "media_pause", "media_play_pause", "media_stop", "media_next_track",
-                     "media_previous_track", "volume_set", "volume_mute", "volume_up", "volume_down", "select_source"],
+                     "media_previous_track", "volume_set", "volume_mute", "volume_up", "volume_down", "select_source",
+                     "button", "play_media"],                       # 0.11.0: button/play_media yalnız webostv (call_action)
     "humidifier": ["turn_on", "turn_off", "set_humidity"], "scene": ["turn_on"], "script": ["turn_on"], "button": ["press"],
 }
 DATA_KEYS = {
     "light": ["brightness", "brightness_pct", "color_temp_kelvin", "rgb_color", "hs_color", "transition", "effect"],
     "fan": ["percentage", "preset_mode", "oscillating"], "cover": ["position", "tilt_position"],
     "climate": ["temperature", "target_temp_high", "target_temp_low", "hvac_mode", "fan_mode", "preset_mode"],
-    "media_player": ["volume_level", "is_volume_muted", "source"], "humidifier": ["humidity"], "lock": ["code"],
+    "media_player": ["volume_level", "is_volume_muted", "source", "button", "media_content_id", "media_content_type"], "humidifier": ["humidity"], "lock": ["code"],
 }
 
 # --- sccrypt 1.1 çözücü (kamber/server/3dparty/sccrypt/1.1) — panel PIN'i bulutta sccrypt::create_password ile saklanır
@@ -405,7 +414,7 @@ class Yerel:
         r = self.a.registry.get(eid)
         if not r or r.get("disabled"): return None
         acik = self.a.exposed(eid); st = self.a._states.get(eid) if acik else None
-        at = {k: v for k, v in ((st or {}).get("attributes") or {}).items() if k not in STRIP_ATTR} if st else None
+        at = self.a.attr_disari(eid, st) if st else None
         return {"entity_id": eid, "domain": r["domain"], "device_class": r.get("device_class") or None, "name": r.get("name") or eid,
                 "device_id": r.get("device_id") or None, "area_id": r.get("area_id") or None, "unit": r.get("unit") or None,
                 "supported_features": int(r.get("supported_features") or 0), "icon": r.get("icon") or None, "exposed": acik, "hidden": bool(r.get("hidden")),
@@ -813,9 +822,15 @@ class Agent:
 
     def exposed(self, eid): return self.expose_all or eid in self.expose
 
+    def attr_disari(self, eid, st):
+        """Buluta/yerele giden öznitelikler: kayıt defterindekiler atılır; 0.11.0 webostv TV'ye kumanda işareti eklenir."""
+        a = {k: v for k, v in ((st or {}).get("attributes") or {}).items() if k not in STRIP_ATTR}
+        if eid.startswith("media_player.") and self.ent_platform.get(eid) == "webostv": a["j8b_kumanda"] = "webostv"
+        return a
+
     def publish_state(self, eid, st):
         if not st or not self.exposed(eid): return
-        a = {k: v for k, v in (st.get("attributes") or {}).items() if k not in STRIP_ATTR}
+        a = self.attr_disari(eid, st)
         self.pub("state/" + eid, {"s": st.get("state"), "a": a, "lc": _ts(st.get("last_changed")), "lu": _ts(st.get("last_updated"))}, 0, True)
 
     def publish_all_exposed(self):
@@ -865,6 +880,18 @@ class Agent:
         if svc not in ALLOWED[domain]: raise PermissionError("geçersiz servis: " + svc)
         data = a.get("data") if isinstance(a.get("data"), dict) else {}
         data = {k: data[k] for k in DATA_KEYS.get(domain, []) if k in data}
+        if domain == "media_player" and svc in ("button", "play_media"):           # 0.11.0 TV kumandası
+            if self.ent_platform.get(eid) != "webostv": raise PermissionError("bu TV kumanda tuşlarını desteklemiyor (yalnız LG webOS)")
+            if svc == "button":
+                tus = str(data.get("button") or "")
+                if tus not in WEBOS_TUS: raise ValueError("geçersiz tuş: " + tus[:20])
+                await self.ha.call({"type": "call_service", "domain": "webostv", "service": "button", "service_data": {"button": tus}, "target": {"entity_id": eid}})
+                return
+            kanal = str(data.get("media_content_id") or "")
+            if data.get("media_content_type") != "channel" or not re.match(KANAL_RE, kanal): raise ValueError("yalnız kanal numarası açılabilir")
+            data = {"media_content_type": "channel", "media_content_id": kanal}
+        elif domain == "media_player":
+            data = {k: v for k, v in data.items() if k in ("volume_level", "is_volume_muted", "source")}
         await self.ha.call({"type": "call_service", "domain": domain, "service": svc, "service_data": data, "target": {"entity_id": eid}})
 
     async def run_actions(self, actions):

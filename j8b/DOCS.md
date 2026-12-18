@@ -26,6 +26,8 @@ On the local network the app and the wall panel now accept only replies signed b
 ## TV remote (0.11.0 · turn on 0.12.0)
 For an LG webOS TV added to Home Assistant (LG webOS TV integration), the j8b app shows a full remote: arrows, OK, Back, Home, channel up/down and channel number. Volume, mute, play/pause and input selection work with any TV or media player. Turning the TV **on** (0.12.0) needs no setup: while the TV is on, the add-on finds it on your network and learns its network (MAC) address; after that j8b wakes it with Wake on LAN. Turn the TV on once with its own remote after installing. On the TV, the "Turn on via Wi-Fi" / "Mobile TV On" setting must be enabled.
 
+App icons (0.13.0): when an app is open on the TV, the add-on takes its icon from Home Assistant once and the remote shows it. Apps that have not been opened yet show a letter tile.
+
 ## Privacy
 Only the current state of the devices you **expose**, your home's online status and the commands you send reach the cloud. Sensor history, cameras, automations and credentials stay at home. Details: https://j8b.net/en/privacy
 
@@ -56,6 +58,8 @@ Yerel ağda uygulama ve duvar paneli artık yalnız bu eklentinin imzaladığı 
 
 ## TV kumandası (0.11.0 · açma 0.12.0)
 Home Assistant'a eklenmiş LG webOS TV'lerde (LG webOS TV entegrasyonu) j8b uygulaması tam kumanda gösterir: yön tuşları, OK, Geri, Ana ekran, kanal +/− ve kanal numarası. Ses, sessiz, oynat/duraklat ve kaynak seçimi her TV ve medya oynatıcıda çalışır. TV'yi **açmak** (0.12.0) kurulum gerektirmez: TV açıkken eklenti onu ağda bulur ve ağ (MAC) adresini öğrenir; sonra j8b TV'yi Wake on LAN ile uyandırır. Kurulumdan sonra TV'yi bir kez kendi kumandasıyla açman yeterli. TV'de "Wi-Fi ile aç" / "Mobil ile TV'yi aç" ayarı açık olmalı.
+
+Uygulama ikonları (0.13.0): TV'de bir uygulama açıldığında eklenti ikonunu Home Assistant'tan bir kez alır ve kumandada gösterir. Henüz açılmamış uygulamalar harfli kutucukla görünür.
 
 ## Gizlilik
 Buluta yalnız **açığa çıkardığın** cihazların anlık durumu, evin çevrimiçi bilgisi ve verdiğin komutlar gider. Sensör geçmişi, kamera, otomasyonlar, kimlik bilgileri evde kalır. Ayrıntı: https://j8b.net/guvenlik

@@ -11,6 +11,9 @@ Ortam:
   STATE_FILE    ./.home.json (uuid + mqtt kimliği)  — add-on'da /data/home.json
   INSTALL_TYPE  os | container | core | dev
 İlke: config gelmeden hiçbir state yayınlanmaz; yalnız expose listesindekiler çıkar; attributes'tan kayıt defterinde olanlar atılır.
+0.13.0: TV UYGULAMA İKONLARI — LG TV'de o an açık uygulamanın ikonunu HA verir (entity_picture → media_player_proxy).
+       Ajan ikonu uygulama başına BİR kez alır (30 günde bir tazeler), event/tvikon ile buluta yollar; kumanda kutucuklarında
+       harf yerine görünür. Yalnız açığa çıkarılmış TV; yalnız PNG/JPEG/WEBP/GIF, en çok 128 KB. Defter: /data/j8b_ikon.json.
 0.12.0: TV'Yİ AÇMA (Wake on LAN) — HA'da otomasyon KURMADAN. LG webOS TV (webostv) açıkken ajan ağda SSDP ile LG TV'leri arar
        (urn:lge-com:service:webos-second-screen:1), yanıt veren TV'yi HA kayıt defterindeki unique_id (= TV'nin uuid'i)
        ile eşleştirir, MAC'ini ağ komşu tablosundan (/proc/net/arp; eklenti host_network'te) öğrenip /data/j8b_tv.json'a
@@ -45,7 +48,7 @@ Ortam:
 0.2.0 (M7): config.automations[] → EVDE çalışan kural motoru (tetik: to|above|below + for_sec; koşul: saat/gün/durum; eylem: call_service);
             cmd {actions:[…]} → sahne (sırayla uygula, tek ack); event/automation → bulutta çalışma kaydı.
 """
-import asyncio, json, os, sys, time, signal, ssl, logging
+import asyncio, base64, hashlib, json, os, sys, time, signal, ssl, logging
 from datetime import datetime, timedelta
 try:
     from zoneinfo import ZoneInfo
@@ -54,7 +57,7 @@ except Exception:  # pragma: no cover
 import aiohttp
 import paho.mqtt.client as mqtt
 
-AGENT_VERSION = "0.12.0"
+AGENT_VERSION = "0.13.0"
 START_TS = time.time()
 log = logging.getLogger("j8b")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -229,6 +232,27 @@ def tv_oku():
     try:
         with open(TV_FILE) as f: d = json.load(f)
         return {k: v for k, v in d.items() if isinstance(v, dict) and MAC_RE.match(str(v.get("mac", "")))}
+    except Exception: return {}
+
+# ---- 0.13.0 TV uygulama ikonları
+IKON_FILE = os.environ.get("J8B_IKON_FILE") or os.path.join(os.path.dirname(TV_FILE), "j8b_ikon.json" if os.path.isdir("/data") else ".j8b_ikon.json")
+IKON_SINIR = 128 * 1024          # API ile aynı (models/tvicons.php)
+IKON_TAZE  = 30 * 86400
+TV_KAPALI  = (None, "off", "unavailable", "unknown", "standby")
+
+def ikon_tur(b):
+    """Görsel türü ilk baytlardan ('' = kabul edilmez; SVG bilerek yok)."""
+    if b[:8] == b"\x89PNG\r\n\x1a\n": return "image/png"
+    if b[:3] == b"\xff\xd8\xff": return "image/jpeg"
+    if b[:4] == b"RIFF" and b[8:12] == b"WEBP": return "image/webp"
+    if b[:6] in (b"GIF87a", b"GIF89a"): return "image/gif"
+    return ""
+
+def ikon_oku(uuid):
+    """{anahtar: zaman} — başka eve ait defter (yeniden eşleştirme) yok sayılır ki ikonlar yeni eve de gitsin."""
+    try:
+        with open(IKON_FILE) as f: d = json.load(f)
+        return {str(k): int(v) for k, v in d["gitti"].items()} if d.get("uuid") == uuid else {}
     except Exception: return {}
 
 def ssdp_ara(st=LG_ST, bekle=3.0):
@@ -684,6 +708,7 @@ class Agent:
         self.ha_drops = 0; self.mq_drops = 0; self.mq_connected = False; self._mq_seen = False; self.last_drop = ""
         # 0.7.0: sistem güncellemeleri
         self.ent_uid = {}; self.tv = tv_oku(); self.tv_task = None                                          # 0.12.0 TV'yi açma
+        self.ikon = ikon_oku(self.uuid); self.ikon_is = set(); self.ikon_bekle = {}                         # 0.13.0 TV ikonları
         self.dev_info = {}; self.ent_platform = {}; self._upd_sig = None; self._upd_timer = None; self.install_tasks = {}
         self.areas = []; self.yerel = Yerel(self)                                                         # 0.9.0 internetsiz çalışma
         m = st["mqtt"]
@@ -908,6 +933,50 @@ class Agent:
         if not st or not self.exposed(eid): return
         a = self.attr_disari(eid, st)
         self.pub("state/" + eid, {"s": st.get("state"), "a": a, "lc": _ts(st.get("last_changed")), "lu": _ts(st.get("last_updated"))}, 0, True)
+        self.ikon_bak(eid, st)
+
+    # --- 0.13.0 TV uygulama ikonları
+    @staticmethod
+    def ikon_anahtar(st):
+        a = (st or {}).get("attributes") or {}
+        return str(a.get("source") or a.get("app_id") or "").strip()[:120]
+
+    def ikon_bak(self, eid, st):
+        """TV'de açık uygulamanın ikonu daha önce gitmediyse arka planda al. Durum yayınının her yolundan çağrılır; ucuz kalmalı."""
+        if not self.mq_connected or self.ent_platform.get(eid) != "webostv" or not eid.startswith("media_player."): return
+        if st.get("state") in TV_KAPALI: return
+        yol = str((st.get("attributes") or {}).get("entity_picture") or ""); k = self.ikon_anahtar(st); t = time.time()
+        if not k or not yol.startswith("/api/media_player_proxy/"): return     # HA token'ı yalnız HA'nın kendi ucuna gider
+        if k in self.ikon_is or t < self.ikon_bekle.get(k, 0) or t - self.ikon.get(k, 0) < IKON_TAZE: return
+        self.ikon_is.add(k)
+        asyncio.ensure_future(self._ikon_al(eid, k, yol))
+
+    async def _ikon_al(self, eid, k, yol):
+        try:
+            await asyncio.sleep(2)                                # uygulamalar arasında hızlı geçişte yanlış ikon alınmasın
+            async with self.session.get(HA_URL + yol, headers={"Authorization": "Bearer " + HA_TOKEN}, allow_redirects=False,
+                                        timeout=aiohttp.ClientTimeout(total=20)) as r:
+                if r.status != 200: raise RuntimeError("HA %d" % r.status)
+                b = bytearray()
+                async for p in r.content.iter_chunked(16384):
+                    b += p
+                    if len(b) > IKON_SINIR: raise RuntimeError("%d KB'tan büyük" % (IKON_SINIR // 1024))
+            b = bytes(b); tur = ikon_tur(b)
+            if not tur: raise RuntimeError("görsel türü tanınmadı")
+            st = self._states.get(eid) or {}                      # HA ucu ŞU ANKİ uygulamanın ikonunu verir: arada değiştiyse at
+            if self.ikon_anahtar(st) != k or st.get("state") in TV_KAPALI or not self.exposed(eid): return
+            if not self.mq_connected: return
+            self.pub("event/tvikon", {"key": k, "app_id": str((st.get("attributes") or {}).get("app_id") or "")[:120], "mime": tur,
+                                      "sha": hashlib.sha256(b).hexdigest(), "data": base64.b64encode(b).decode()}, 1, False)
+            self.ikon[k] = int(time.time())
+            log.info("TV ikonu gönderildi: %s (%d KB)", k, len(b) // 1024 + 1)
+            try:
+                with open(IKON_FILE, "w") as f: json.dump({"uuid": self.uuid, "gitti": self.ikon}, f)
+            except OSError as e: log.warning("ikon defteri yazılamadı: %s", e)
+        except Exception as e:
+            self.ikon_bekle[k] = time.time() + 3600               # ikonsuz uygulama her durum değişiminde yeniden denenmesin
+            log.info("TV ikonu alınamadı (%s): %s", k, (str(e) or e.__class__.__name__)[:80])
+        finally: self.ikon_is.discard(k)
 
     def publish_all_exposed(self):
         n = 0

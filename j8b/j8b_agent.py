@@ -11,6 +11,8 @@ Ortam:
   STATE_FILE    ./.home.json (uuid + mqtt kimliği)  — add-on'da /data/home.json
   INSTALL_TYPE  os | container | core | dev
 İlke: config gelmeden hiçbir state yayınlanmaz; yalnız expose listesindekiler çıkar; attributes'tan kayıt defterinde olanlar atılır.
+0.13.1: ODA ATAMA — HA 2026.10+ adını cihazından alan varlığa (ör. ses çubuğu, TV) kendi odasını yazdırmıyor; HA bu
+       nedenle reddederse oda varlığın CİHAZINA yazılır (config/device_registry/update). Ad/gizle aynı istekte yine uygulanır.
 0.13.0: TV UYGULAMA İKONLARI — LG TV'de o an açık uygulamanın ikonunu HA verir (entity_picture → media_player_proxy).
        Ajan ikonu uygulama başına BİR kez alır (30 günde bir tazeler), event/tvikon ile buluta yollar; kumanda kutucuklarında
        harf yerine görünür. Yalnız açığa çıkarılmış TV; yalnız PNG/JPEG/WEBP/GIF, en çok 128 KB. Defter: /data/j8b_ikon.json.
@@ -57,7 +59,7 @@ except Exception:  # pragma: no cover
 import aiohttp
 import paho.mqtt.client as mqtt
 
-AGENT_VERSION = "0.13.0"
+AGENT_VERSION = "0.13.1"
 START_TS = time.time()
 log = logging.getLogger("j8b")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -1172,7 +1174,15 @@ class Agent:
             msg["hidden_by"] = "user" if c["hidden"] else None
         if len(msg) == 2:
             raise ValueError("Değiştirilecek alan yok")
-        await self.ha.call(msg)
+        try:
+            await self.ha.call(msg)
+        except RuntimeError as e:
+            # 0.13.1: HA 2026.10+ "An entity without a name of its own cannot have an area of its own, set the area on its device instead"
+            if not msg.get("area_id") or "area of its own" not in str(e): raise
+            dev = (self.registry.get(eid) or {}).get("device_id")
+            if not dev: raise ValueError("Bu cihazın odası Home Assistant'ta değiştirilemiyor; önce cihaza bir ad ver")
+            await self.ha.call({"type": "config/device_registry/update", "device_id": dev, "area_id": msg.pop("area_id")})
+            if len(msg) > 2: await self.ha.call(msg)               # ad/simge/gizle aynı istekte geldiyse
         await self.sync_registry()                                 # bulut hemen görsün (olayı beklemeden)
 
     def schedule_registry(self):

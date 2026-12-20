@@ -11,6 +11,9 @@ Ortam:
   STATE_FILE    ./.home.json (uuid + mqtt kimliği)  — add-on'da /data/home.json
   INSTALL_TYPE  os | container | core | dev
 İlke: config gelmeden hiçbir state yayınlanmaz; yalnız expose listesindekiler çıkar; attributes'tan kayıt defterinde olanlar atılır.
+0.14.0: KLİMA KUMANDASI + SES MODU — climate.set_swing_mode / set_swing_horizontal_mode (kanat) ve media_player.select_sound_mode
+       (ses çubuğu). Klima ve medya durumuna a.j8b_tam=true eklenir: istemci bu düğmeleri yalnız o zaman gösterir (eski ajan
+       servisi reddederdi). Google Cast hoparlörü Cast ile açılamaz; HA'nın ham hatası yerine nedeni yazılır.
 0.13.1: ODA ATAMA — HA 2026.10+ adını cihazından alan varlığa (ör. ses çubuğu, TV) kendi odasını yazdırmıyor; HA bu
        nedenle reddederse oda varlığın CİHAZINA yazılır (config/device_registry/update). Ad/gizle aynı istekte yine uygulanır.
 0.13.0: TV UYGULAMA İKONLARI — LG TV'de o an açık uygulamanın ikonunu HA verir (entity_picture → media_player_proxy).
@@ -59,7 +62,7 @@ except Exception:  # pragma: no cover
 import aiohttp
 import paho.mqtt.client as mqtt
 
-AGENT_VERSION = "0.13.1"
+AGENT_VERSION = "0.14.0"
 START_TS = time.time()
 log = logging.getLogger("j8b")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -317,17 +320,17 @@ ALLOWED = {
     "switch": ["turn_on", "turn_off", "toggle"], "light": ["turn_on", "turn_off", "toggle"], "input_boolean": ["turn_on", "turn_off", "toggle"],
     "fan": ["turn_on", "turn_off", "toggle", "set_percentage", "set_preset_mode", "oscillate"],
     "cover": ["open_cover", "close_cover", "stop_cover", "set_cover_position", "set_cover_tilt_position"], "lock": ["lock", "unlock"],
-    "climate": ["set_temperature", "set_hvac_mode", "set_fan_mode", "set_preset_mode", "turn_on", "turn_off"],
+    "climate": ["set_temperature", "set_hvac_mode", "set_fan_mode", "set_preset_mode", "set_swing_mode", "set_swing_horizontal_mode", "turn_on", "turn_off"],
     "media_player": ["turn_on", "turn_off", "media_play", "media_pause", "media_play_pause", "media_stop", "media_next_track",
-                     "media_previous_track", "volume_set", "volume_mute", "volume_up", "volume_down", "select_source",
+                     "media_previous_track", "volume_set", "volume_mute", "volume_up", "volume_down", "select_source", "select_sound_mode",
                      "button", "play_media"],                       # 0.11.0: button/play_media yalnız webostv (call_action)
     "humidifier": ["turn_on", "turn_off", "set_humidity"], "scene": ["turn_on"], "script": ["turn_on"], "button": ["press"],
 }
 DATA_KEYS = {
     "light": ["brightness", "brightness_pct", "color_temp_kelvin", "rgb_color", "hs_color", "transition", "effect"],
     "fan": ["percentage", "preset_mode", "oscillating"], "cover": ["position", "tilt_position"],
-    "climate": ["temperature", "target_temp_high", "target_temp_low", "hvac_mode", "fan_mode", "preset_mode"],
-    "media_player": ["volume_level", "is_volume_muted", "source", "button", "media_content_id", "media_content_type"], "humidifier": ["humidity"], "lock": ["code"],
+    "climate": ["temperature", "target_temp_high", "target_temp_low", "hvac_mode", "fan_mode", "preset_mode", "swing_mode", "swing_horizontal_mode"],
+    "media_player": ["volume_level", "is_volume_muted", "source", "sound_mode", "button", "media_content_id", "media_content_type"], "humidifier": ["humidity"], "lock": ["code"],
 }
 
 # --- sccrypt 1.1 çözücü (kamber/server/3dparty/sccrypt/1.1) — panel PIN'i bulutta sccrypt::create_password ile saklanır
@@ -926,6 +929,7 @@ class Agent:
     def attr_disari(self, eid, st):
         """Buluta/yerele giden öznitelikler: kayıt defterindekiler atılır; 0.11.0 webostv TV'ye kumanda işareti eklenir."""
         a = {k: v for k, v in ((st or {}).get("attributes") or {}).items() if k not in STRIP_ATTR}
+        if eid.startswith(("climate.", "media_player.")): a["j8b_tam"] = True      # 0.14.0: kanat / ses modu servisleri var
         if eid.startswith("media_player.") and self.ent_platform.get(eid) == "webostv":
             a["j8b_kumanda"] = "webostv"
             if eid in self.tv: a["j8b_wol"] = True                 # 0.12.0: ajan bu TV'yi kendisi açabilir
@@ -1038,9 +1042,15 @@ class Agent:
             if data.get("media_content_type") != "channel" or not re.match(KANAL_RE, kanal): raise ValueError("yalnız kanal numarası açılabilir")
             data = {"media_content_type": "channel", "media_content_id": kanal}
         elif domain == "media_player":
-            data = {k: v for k, v in data.items() if k in ("volume_level", "is_volume_muted", "source")}
+            data = {k: v for k, v in data.items() if k in ("volume_level", "is_volume_muted", "source", "sound_mode")}
             if svc == "turn_on" and self.ent_platform.get(eid) == "webostv":      # 0.12.0: TV'yi ajan uyandırır
                 return await self.tv_ac(eid)
+            if svc == "turn_on" and self.ent_platform.get(eid) == "cast":         # 0.14.0: Cast'te "aç" = uygulama başlat; çoğu hoparlörde düşer
+                try:
+                    return await self.ha.call({"type": "call_service", "domain": domain, "service": svc, "service_data": data, "target": {"entity_id": eid}})
+                except RuntimeError as e:
+                    log.info("cast turn_on: %s", str(e)[:120])
+                    raise RuntimeError("Bu cihaz Google Cast ile bağlı ve Cast üzerinden açılamıyor. Home Assistant'a cihazın kendi entegrasyonunu ekle.")
         await self.ha.call({"type": "call_service", "domain": domain, "service": svc, "service_data": data, "target": {"entity_id": eid}})
 
     # --- 0.12.0 TV'yi açma (Wake on LAN) ---------------------------------------------------------------------------

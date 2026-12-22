@@ -62,7 +62,7 @@ except Exception:  # pragma: no cover
 import aiohttp
 import paho.mqtt.client as mqtt
 
-AGENT_VERSION = "0.15.0"
+AGENT_VERSION = "0.16.0"
 START_TS = time.time()
 log = logging.getLogger("j8b")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -88,6 +88,12 @@ KAP_DURUM  = os.environ.get("J8B_GUNCELLEYICI_DURUM") or "/guncelleyici/durum.js
 KAP_ISTEK  = os.environ.get("J8B_GUNCELLEYICI_ISTEK") or "/istek"
 KAP_SURUYOR = {"indiriliyor", "durduruluyor", "kopyalaniyor", "baslatiliyor", "bekleniyor", "geri_aliniyor"}
 CORE_EID   = "update.home_assistant_core_update"
+J8B_EID    = "update.j8b_update"                 # 0.16.0: Docker kurulumunda j8b'nin kendi güncellemesi (HAOS'taki eklenti öğesiyle aynı ad)
+KAP_BEKLEYEN = os.path.join(os.path.dirname(STATE_FILE) or ".", "kap_bekleyen.json")   # j8b kendini güncellerken ajan kapanır; istek kimliği burada yaşar
+
+def surum_t(v):
+    try: return tuple(int(x) for x in str(v).split("."))
+    except ValueError: return ()
 STRIP_ATTR = {"friendly_name", "icon", "supported_features", "attribution", "entity_picture"}
 # 0.11.0 TV kumandası: webostv.button'un kabul ettiği tuşlar (aiowebostv). Ses/sessiz ayrı servislerle (volume_*) gider.
 WEBOS_TUS = {"UP", "DOWN", "LEFT", "RIGHT", "ENTER", "BACK", "HOME", "MENU", "EXIT", "INFO", "DASH", "ASTERISK", "CC",
@@ -722,7 +728,7 @@ class Agent:
         self.ent_uid = {}; self.tv = tv_oku(); self.tv_task = None                                          # 0.12.0 TV'yi açma
         self.ikon = ikon_oku(self.uuid); self.ikon_is = set(); self.ikon_bekle = {}                         # 0.13.0 TV ikonları
         self.dev_info = {}; self.ent_platform = {}; self._upd_sig = None; self._upd_timer = None; self.install_tasks = {}
-        self.kap = None; self.kap_yedek = False; self.kap_bekleyen = None; self.kap_task = None                  # 0.15.0 Docker kurulumu Core güncellemesi
+        self.kap = None; self.kap_yedek = False; self.kap_bekleyen = self.kap_bekleyen_oku(); self.kap_task = None                  # 0.15.0 Docker kurulumu Core güncellemesi
         self.areas = []; self.yerel = Yerel(self)                                                         # 0.9.0 internetsiz çalışma
         m = st["mqtt"]
         self.mq = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=m["user"], protocol=mqtt.MQTTv311, clean_session=True)
@@ -880,8 +886,8 @@ class Agent:
                         "backup": bool(int(a.get("supported_features") or 0) & self.UPD_FEAT_BACKUP),
                         "installable": bool(int(a.get("supported_features") or 0) & self.UPD_FEAT_INSTALL),
                         "self": kind == "addon" and (dev.get("name") or "").strip().lower() == "j8b"})
-        k = self.kap_item()
-        if k: out = [x for x in out if x["entity_id"] != CORE_EID] + [k]
+        for k in (self.kap_item(), self.kap_j8b_item()):
+            if k: out = [x for x in out if x["entity_id"] != k["entity_id"]] + [k]
         return out
 
     # --- 0.15.0 Docker kurulumunda HA Core güncellemesi (kutudaki j8b-guncelleyici ile)
@@ -893,11 +899,41 @@ class Agent:
         if not self.kap_aktif(): return None
         d = self.kap; is_ = d.get("is") or {}
         kurulu = str(d.get("kurulu") or self.ha_version or ""); son = str(d.get("son") or "")
-        suruyor = self.kap_yedek or self.kap_bekleyen is not None or is_.get("asama") in KAP_SURUYOR
+        b = self.kap_bekleyen or {}
+        suruyor = self.kap_yedek or b.get("is", "core") == "core" and bool(b) or (is_.get("is") or "core") == "core" and is_.get("asama") in KAP_SURUYOR
         return {"entity_id": CORE_EID, "kind": "core", "title": "Home Assistant Core", "installed": kurulu or None, "latest": son or kurulu or None,
                 "available": bool(son and kurulu and son != kurulu), "in_progress": suruyor, "pct": None,
                 "release_url": ("https://www.home-assistant.io/blog/" if son else ""), "summary": "", "skipped": None, "auto": False,
                 "backup": True, "installable": True, "self": False}
+
+    def kap_j8b_item(self):
+        """0.16.0: j8b'nin kendisi. Kurulu = çalışan ajan; son = güncelleyicinin okuduğu yayınlanmış sürüm (eklenti mağazasıyla aynı)."""
+        if not self.kap_aktif(): return None
+        j = self.kap.get("j8b") or {}
+        if not j.get("kurulu"): return None                       # eski güncelleyici: j8b işini bilmiyor
+        son = str(j.get("son") or ""); is_ = self.kap.get("is") or {}; b = self.kap_bekleyen or {}
+        suruyor = b.get("is") == "j8b" or is_.get("is") == "j8b" and is_.get("asama") in KAP_SURUYOR
+        return {"entity_id": J8B_EID, "kind": "addon", "title": "j8b", "installed": AGENT_VERSION, "latest": son or AGENT_VERSION,
+                "available": bool(son) and surum_t(son) > surum_t(AGENT_VERSION), "in_progress": suruyor, "pct": None,
+                "release_url": "https://github.com/sezaicetin/j8b-addons", "summary": "", "skipped": None, "auto": False,
+                "backup": False, "installable": True, "self": True}
+
+    @staticmethod
+    def kap_bekleyen_oku():
+        try:
+            with open(KAP_BEKLEYEN) as f: b = json.load(f)
+            return b if isinstance(b, dict) and b.get("id") and time.time() - float(b.get("t") or 0) < 3600 else None
+        except (OSError, ValueError, TypeError): return None
+
+    def kap_bekleyen_yaz(self, b):
+        self.kap_bekleyen = b
+        try:
+            if b is None:
+                if os.path.exists(KAP_BEKLEYEN): os.unlink(KAP_BEKLEYEN)
+            else:
+                with open(KAP_BEKLEYEN + ".tmp", "w") as f: json.dump(b, f)
+                os.replace(KAP_BEKLEYEN + ".tmp", KAP_BEKLEYEN)
+        except OSError as e: log.warning("bekleyen istek kaydedilemedi: %s", e)
 
     @staticmethod
     def kap_oku():
@@ -916,10 +952,11 @@ class Agent:
             a = is_.get("asama")
             if a in KAP_SURUYOR: b["goruldu"] = True
             elif a in ("tamam", "geri_alindi", "hata"):
-                self.kap_bekleyen = None; ok = a == "tamam"
-                log.info("Core güncellemesi bitti: %s — %s", a, is_.get("mesaj") or "")
+                self.kap_bekleyen_yaz(None); ok = a == "tamam"
+                eid = J8B_EID if b.get("is") == "j8b" else CORE_EID
+                log.info("%s güncellemesi bitti: %s — %s", "j8b" if eid == J8B_EID else "Core", a, is_.get("mesaj") or "")
                 if self.mq_connected:
-                    r = {"entity_id": CORE_EID, "ok": ok, "ts": int(time.time())}
+                    r = {"entity_id": eid, "ok": ok, "ts": int(time.time())}
                     if ok: r["version"] = is_.get("hedef")
                     else: r["error"] = str(is_.get("mesaj") or a)[:200]
                     self.pub("event/update_result", r, 1, False)
@@ -932,8 +969,8 @@ class Agent:
                 self.kap_tazele()
                 b = self.kap_bekleyen
                 if b and not b.get("goruldu") and time.time() - b["t"] > 120:    # servis isteği 2 dk'da almadıysa (kapalı/kurulu değil)
-                    self.kap_bekleyen = None; self.schedule_updates()
-                    if self.mq_connected: self.pub("event/update_result", {"entity_id": CORE_EID, "ok": False, "error": "Kutudaki güncelleyici isteği almadı (servis çalışmıyor olabilir)", "ts": int(time.time())}, 1, False)
+                    self.kap_bekleyen_yaz(None); self.schedule_updates()
+                    if self.mq_connected: self.pub("event/update_result", {"entity_id": J8B_EID if b.get("is") == "j8b" else CORE_EID, "ok": False, "error": "Kutudaki güncelleyici isteği almadı (servis çalışmıyor olabilir)", "ts": int(time.time())}, 1, False)
             except Exception as e: log.warning("güncelleyici durumu okunamadı: %s", e)
             await asyncio.sleep(3 if (self.kap_bekleyen or self.kap_yedek) else 15)
 
@@ -952,16 +989,31 @@ class Agent:
             if ev.get("manager_state") == "create_backup" and ev.get("state") == "completed": return
         raise RuntimeError("Yedek 30 dakikada bitmedi; güncelleme başlatılmadı")
 
-    def kap_istek_yaz(self, rid, hedef):
+    def kap_istek_yaz(self, rid, hedef, is_="core"):
         os.makedirs(KAP_ISTEK, exist_ok=True)
         yol = os.path.join(KAP_ISTEK, "istek.json"); tmp = yol + ".tmp"
-        with open(tmp, "w") as f: json.dump({"id": rid, "is": "core", "hedef": hedef}, f)
+        with open(tmp, "w") as f: json.dump({"id": rid, "is": is_, "hedef": hedef}, f)
         os.replace(tmp, yol)
+
+    async def kap_kur_j8b(self):
+        """j8b kendini günceller: istek yazılır, ack hemen döner. Güncelleyici bu kapsayıcıyı yeniden kurar;
+        sonucu (kimlik diskte) yeni sürümdeki ajan, başarısızsa geri dönen eski ajan bildirir."""
+        k = self.kap_j8b_item()
+        if not k["available"]: raise RuntimeError("Bu öğe için yüklenecek güncelleme yok")
+        if k["in_progress"] or (self.kap_item() or {}).get("in_progress"): raise RuntimeError("Bir güncelleme zaten sürüyor")
+        rid = secrets.token_hex(8)
+        self.kap_bekleyen_yaz({"id": rid, "t": time.time(), "hedef": k["latest"], "is": "j8b"})
+        try: self.kap_istek_yaz(rid, k["latest"], "j8b")
+        except OSError as e:
+            self.kap_bekleyen_yaz(None); raise RuntimeError("Güncelleme isteği yazılamadı: " + str(e)[:100])
+        log.info("j8b güncelleme isteği kutuya verildi: %s → %s", AGENT_VERSION, k["latest"])
+        self.schedule_updates()
 
     async def kap_kur(self, c):
         k = self.kap_item()
         if not k["available"]: raise RuntimeError("Bu öğe için yüklenecek güncelleme yok")
         if k["in_progress"]: raise RuntimeError("Bu güncelleme zaten yükleniyor")
+        if (self.kap_j8b_item() or {}).get("in_progress"): raise RuntimeError("Bir güncelleme zaten sürüyor")
         if not self.ha_up or self.ha is None: raise RuntimeError("Home Assistant şu an yanıt vermiyor (yeniden başlıyor olabilir)")
         hedef = k["latest"]; ha = self.ha; yedek = bool(c.get("backup")); acked = [False]
         rid = secrets.token_hex(8)
@@ -971,11 +1023,11 @@ class Agent:
                     self.kap_yedek = True; self.schedule_updates()
                     await self.kap_yedekle(ha)
                     log.info("Core güncellemesi öncesi yedek alındı")
-                self.kap_bekleyen = {"id": rid, "t": time.time(), "hedef": hedef}
+                self.kap_bekleyen_yaz({"id": rid, "t": time.time(), "hedef": hedef, "is": "core"})
                 self.kap_istek_yaz(rid, hedef)
                 log.info("Core güncelleme isteği kutuya verildi: %s → %s", k["installed"], hedef)
             except Exception as e:
-                self.kap_bekleyen = None
+                self.kap_bekleyen_yaz(None)
                 log.warning("Core güncellemesi başlatılamadı: %s", e)
                 if acked[0] and self.mq_connected: self.pub("event/update_result", {"entity_id": CORE_EID, "ok": False, "error": str(e)[:200], "ts": int(time.time())}, 1, False)
                 return e
@@ -1009,6 +1061,7 @@ class Agent:
         Sonuç buluta event/update_result ile gider; bağlantı kopması sonucu DEĞİLDİR (yeniden başlama)."""
         eid = str(c.get("entity_id") or "")
         if eid == CORE_EID and self.kap_aktif(): return await self.kap_kur(c)
+        if eid == J8B_EID and self.kap_j8b_item(): return await self.kap_kur_j8b()
         if not eid.startswith("update.") or eid not in self._states: raise ValueError("güncelleme öğesi yok: " + eid)
         if not self.ha_up or self.ha is None: raise RuntimeError("Home Assistant şu an yanıt vermiyor (yeniden başlıyor olabilir)")
         st = self._states[eid]; a = st.get("attributes") or {}

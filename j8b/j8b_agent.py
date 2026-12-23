@@ -11,6 +11,9 @@ Ortam:
   STATE_FILE    ./.home.json (uuid + mqtt kimliği)  — add-on'da /data/home.json
   INSTALL_TYPE  os | container | core | dev
 İlke: config gelmeden hiçbir state yayınlanmaz; yalnız expose listesindekiler çıkar; attributes'tan kayıt defterinde olanlar atılır.
+0.17.0: ZIGBEE CİHAZ EKLEME — cmd {domain:j8b, service:zigbee_permit, duration} → HA zha.permit (30-254 sn; ev yeni
+       Zigbee cihazı kabul eder). YALNIZ bu tek servis; genel beyaz liste (ALLOWED) genişlemedi. status'a "zigbee"
+       (HA'da ZHA yüklü mü: get_config.components + component_loaded olayı) → bulut düğmeyi yalnız Zigbee'li evde gösterir.
 0.14.0: KLİMA KUMANDASI + SES MODU — climate.set_swing_mode / set_swing_horizontal_mode (kanat) ve media_player.select_sound_mode
        (ses çubuğu). Klima ve medya durumuna a.j8b_tam=true eklenir: istemci bu düğmeleri yalnız o zaman gösterir (eski ajan
        servisi reddederdi). Google Cast hoparlörü Cast ile açılamaz; HA'nın ham hatası yerine nedeni yazılır.
@@ -62,7 +65,7 @@ except Exception:  # pragma: no cover
 import aiohttp
 import paho.mqtt.client as mqtt
 
-AGENT_VERSION = "0.16.0"
+AGENT_VERSION = "0.17.0"
 START_TS = time.time()
 log = logging.getLogger("j8b")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -720,6 +723,7 @@ class Agent:
         self.lat = None; self.lon = None; self.weather_task = None                                       # 0.4.0 hava (Open-Meteo)
         self.sun = {}; self.sched_fired = {}; self.sched_task = None                                       # 0.5.0 zaman/güneş tetikleri
         self.registry = {}; self.iot_cache = {}; self.ha = None; self.ha_version = ""
+        self.zigbee = False                                                                              # 0.17.0 HA'da ZHA yüklü mü
         self.loop = None; self.q = asyncio.Queue(); self.session = None
         # 0.6.0: HA ve bulut AYRI izlenir
         self.ha_up = False; self.ha_state = "starting"; self.ha_down_since = None
@@ -781,7 +785,7 @@ class Agent:
                 "ha_state": self.ha_state, "ha_down_since": self.ha_down_since,
                 "uptime": int(time.time() - START_TS), "host_uptime": _host_uptime(), "mem": _proc_meminfo(),
                 "ha_drops": self.ha_drops, "mq_drops": self.mq_drops, "last_drop": self.last_drop,
-                "local": {"ips": self.yerel.ips, "port": LOCAL_PORT}}
+                "local": {"ips": self.yerel.ips, "port": LOCAL_PORT}, "zigbee": self.zigbee}
 
     def publish_status(self, online=True):
         self.pub("status", self.status_payload(online), 1, True)
@@ -1315,6 +1319,8 @@ class Agent:
                 await self.install_update(c); ok = True
             elif c.get("domain") == "j8b" and c.get("service") == "registry":       # 0.8.0 ad/oda/simge/gizle
                 await self.registry_edit(c); ok = True
+            elif c.get("domain") == "j8b" and c.get("service") == "zigbee_permit":  # 0.17.0 Zigbee cihaz ekleme
+                await self.zigbee_permit(c); ok = True
             elif isinstance(c.get("actions"), list):                 # M7: sahne — çoklu eylem, tek ack
                 errs = await self.run_actions(c["actions"]); ok = not errs; err = "; ".join(errs)[:200] or None
             else:
@@ -1323,6 +1329,26 @@ class Agent:
             err = str(e)[:200]
         self.pub("ack/" + rid, {"ok": ok, "error": err, "ts": int(time.time())}, 1, False)
         log.info("cmd %s → %s %s", rid[:8], "ok" if ok else "HATA", err or "")
+
+    # --- 0.17.0 Zigbee cihaz ekleme: ev belirli süre yeni cihaz kabul eder (HA zha.permit). Yetki bulutta (admin+).
+    ZIGBEE_SURE = (30, 254)                                        # zha.permit en çok 254 sn kabul eder
+    async def zigbee_permit(self, c):
+        if not self.ha_up or self.ha is None:
+            raise RuntimeError("Home Assistant şu an yanıt vermiyor (yeniden başlıyor olabilir)")
+        if not self.zigbee:
+            raise ValueError("Bu evde Zigbee kurulu değil (Home Assistant'ta Zigbee Home Automation yok)")
+        try: sure = int(c.get("duration") or 180)
+        except (TypeError, ValueError): sure = 180
+        sure = max(self.ZIGBEE_SURE[0], min(self.ZIGBEE_SURE[1], sure))
+        await self.ha.call({"type": "call_service", "domain": "zha", "service": "permit", "service_data": {"duration": sure}})
+        log.info("Zigbee: %d sn yeni cihaz kabul ediliyor", sure)
+
+    def zigbee_gor(self, var):
+        """ZHA durumu değişti → bulut hemen öğrensin (düğme görünsün/gizlensin)."""
+        var = bool(var)
+        if var == self.zigbee: return
+        self.zigbee = var; log.info("Zigbee (ZHA) %s", "bulundu" if var else "yok")
+        if self.mq_connected: self.publish_status(True)
 
     # --- 0.8.0 kayıt düzenleme: HA'nın kendi kayıt defterine yazılır (tek doğru kaynak HA)
     async def registry_edit(self, c):
@@ -1511,8 +1537,11 @@ class Agent:
                 log.warning("zamanlayıcı hatası: %s", e)
             await asyncio.sleep(20)
 
-    REG_OLAY = ("entity_registry_updated", "area_registry_updated", "device_registry_updated")
+    REG_OLAY = ("entity_registry_updated", "area_registry_updated", "device_registry_updated", "component_loaded")
     async def on_ha_event(self, ev):
+        if ev.get("event_type") == "component_loaded":     # 0.17.0: ZHA HA yeniden başlamadan sonradan kurulabilir
+            if (ev.get("data") or {}).get("component") == "zha": self.zigbee_gor(True)
+            return
         if ev.get("event_type") in self.REG_OLAY:            # 0.8.0: HA arayüzünde ad/oda değişti → buluta yansısın
             self.schedule_registry(); return
         if ev.get("event_type") != "state_changed": return
@@ -1572,6 +1601,7 @@ class Agent:
                     except Exception as e: log.warning("%s aboneliği alınamadı: %s", olay, e)
                 try:                                               # HA'nın saat dilimi → otomasyon saat koşulları
                     cfg = await self.ha.call({"type": "get_config"}); tzname = (cfg or {}).get("time_zone") or ""
+                    self.zigbee_gor("zha" in ((cfg or {}).get("components") or []))            # 0.17.0
                     self.tz = ZoneInfo(tzname) if (tzname and ZoneInfo) else None
                     if (cfg or {}).get("latitude") is not None: self.lat = float(cfg["latitude"]); self.lon = float(cfg["longitude"])
                     log.info("Saat dilimi: %s · konum: %s", tzname or "sistem", ("%.3f,%.3f" % (self.lat, self.lon)) if self.lat is not None else "yok")

@@ -11,6 +11,9 @@ Ortam:
   STATE_FILE    ./.home.json (uuid + mqtt kimliği)  — add-on'da /data/home.json
   INSTALL_TYPE  os | container | core | dev
 İlke: config gelmeden hiçbir state yayınlanmaz; yalnız expose listesindekiler çıkar; attributes'tan kayıt defterinde olanlar atılır.
+0.18.0: KUMANDA DÜĞMESİ TETİĞİ — trigger {type:"button", entity_id:"event.*", press:"single_press"|"multi_press"|"long_press_end"|""}.
+        HA event varlığının durumu her basışta yeni zaman damgası olur; attributes.event_type basış türüdür.
+        Eski durum yok/unavailable ise (HA açılışı, geri yükleme) TETİKLENMEZ — yalnız gerçek basış.
 0.17.0: ZIGBEE CİHAZ EKLEME — cmd {domain:j8b, service:zigbee_permit, duration} → HA zha.permit (30-254 sn; ev yeni
        Zigbee cihazı kabul eder). YALNIZ bu tek servis; genel beyaz liste (ALLOWED) genişlemedi. status'a "zigbee"
        (HA'da ZHA yüklü mü: get_config.components + component_loaded olayı) → bulut düğmeyi yalnız Zigbee'li evde gösterir.
@@ -65,7 +68,7 @@ except Exception:  # pragma: no cover
 import aiohttp
 import paho.mqtt.client as mqtt
 
-AGENT_VERSION = "0.17.0"
+AGENT_VERSION = "0.18.0"
 START_TS = time.time()
 log = logging.getLogger("j8b")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -1452,9 +1455,21 @@ class Agent:
         finally:
             self.rule_tasks.pop(rid, None)
 
+    def button_fires(self, t, old, new):
+        """0.18.0 kumanda: event.* durumu yeni zaman damgasına geçti mi + basış türü uydu mu?
+        old yok / unavailable / aynı damga → HA açılışı ya da geri yükleme, basış DEĞİL."""
+        ns = (new or {}).get("state"); os_ = (old or {}).get("state")
+        if not old or ns in (None, "unavailable", "unknown") or os_ in (None, "unavailable") or ns == os_: return False
+        want = t.get("press") or ""
+        return not want or ((new.get("attributes") or {}).get("event_type") == want)
+
     def eval_rules(self, eid, old, new):
         for r in self.rules:
             t = r["trigger"]
+            if t.get("type") == "button":
+                if t.get("entity_id") == eid and self.button_fires(t, old, new) and r.get("id") not in self.rule_tasks:
+                    self.rule_tasks[r.get("id")] = asyncio.ensure_future(self.fire_rule(r, 0))
+                continue
             if (t.get("type") or "entity") != "entity": continue
             if t.get("entity_id") != eid: continue
             if self.rule_fires(r, old, new):

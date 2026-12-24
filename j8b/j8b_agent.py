@@ -11,6 +11,10 @@ Ortam:
   STATE_FILE    ./.home.json (uuid + mqtt kimliği)  — add-on'da /data/home.json
   INSTALL_TYPE  os | container | core | dev
 İlke: config gelmeden hiçbir state yayınlanmaz; yalnız expose listesindekiler çıkar; attributes'tan kayıt defterinde olanlar atılır.
+0.19.0: CİHAZ ADI/ODASI + AYARLAR — cmd {domain:j8b, service:device_edit, device_id, name?, area_id?, new_area?} → HA
+        config/device_registry/update (name_by_user, area_id). Ayarlar: select.select_option {option} ve number.set_value
+        {value}; seçenek durumun options listesinde, sayı min-max arasında olmalı (sirenin sesi/süresi, sensör hassasiyeti).
+        Kendi adı olmayan varlık (has_entity_name + ad yok) cihazın adını alır: kayıt yayınında cihazın GÜNCEL adı kullanılır.
 0.18.0: KUMANDA DÜĞMESİ TETİĞİ — trigger {type:"button", entity_id:"event.*", press:"single_press"|"multi_press"|"long_press_end"|""}.
         HA event varlığının durumu her basışta yeni zaman damgası olur; attributes.event_type basış türüdür.
         Eski durum yok/unavailable ise (HA açılışı, geri yükleme) TETİKLENMEZ — yalnız gerçek basış.
@@ -68,7 +72,7 @@ except Exception:  # pragma: no cover
 import aiohttp
 import paho.mqtt.client as mqtt
 
-AGENT_VERSION = "0.18.0"
+AGENT_VERSION = "0.19.0"
 START_TS = time.time()
 log = logging.getLogger("j8b")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -344,12 +348,14 @@ ALLOWED = {
                      "media_previous_track", "volume_set", "volume_mute", "volume_up", "volume_down", "select_source", "select_sound_mode",
                      "button", "play_media"],                       # 0.11.0: button/play_media yalnız webostv (call_action)
     "humidifier": ["turn_on", "turn_off", "set_humidity"], "scene": ["turn_on"], "script": ["turn_on"], "button": ["press"],
+    "select": ["select_option"], "number": ["set_value"],          # 0.19.0 cihaz ayarları (değer call_action'da durumla sınanır)
 }
 DATA_KEYS = {
     "light": ["brightness", "brightness_pct", "color_temp_kelvin", "rgb_color", "hs_color", "transition", "effect"],
     "fan": ["percentage", "preset_mode", "oscillating"], "cover": ["position", "tilt_position"],
     "climate": ["temperature", "target_temp_high", "target_temp_low", "hvac_mode", "fan_mode", "preset_mode", "swing_mode", "swing_horizontal_mode"],
     "media_player": ["volume_level", "is_volume_muted", "source", "sound_mode", "button", "media_content_id", "media_content_type"], "humidifier": ["humidity"], "lock": ["code"],
+    "select": ["option"], "number": ["value"],
 }
 
 # --- sccrypt 1.1 çözücü (kamber/server/3dparty/sccrypt/1.1) — panel PIN'i bulutta sccrypt::create_password ile saklanır
@@ -832,8 +838,10 @@ class Agent:
         for e in ents:
             eid = e["entity_id"]; self.ent_platform[eid] = e.get("platform") or ""; self.ent_uid[eid] = str(e.get("unique_id") or "")
             st = states.get(eid, {}); attr = st.get("attributes", {}) if st else {}
+            # 0.19.0: kendi adı olmayan varlık cihazın adını taşır; friendly_name cihaz yeni adlandırılınca bir an eski kalabilir
+            dev_ad = (self.dev_info.get(e.get("device_id") or "") or {}).get("name", "") if e.get("has_entity_name") else ""
             item = {"entity_id": eid, "domain": eid.split(".", 1)[0], "device_class": e.get("device_class") or e.get("original_device_class") or attr.get("device_class", "") or "",
-                    "name": e.get("name") or e.get("original_name") or attr.get("friendly_name", "") or eid, "device_id": e.get("device_id") or "",
+                    "name": e.get("name") or e.get("original_name") or dev_ad or attr.get("friendly_name", "") or eid, "device_id": e.get("device_id") or "",
                     "area_id": e.get("area_id") or dev_area.get(e.get("device_id") or "", ""), "unit": e.get("unit_of_measurement") or attr.get("unit_of_measurement", "") or "",
                     "supported_features": int(e.get("supported_features") or attr.get("supported_features") or 0), "icon": e.get("icon") or e.get("original_icon") or attr.get("icon", "") or "",
                     "disabled": bool(e.get("disabled_by")), "hidden": bool(e.get("hidden_by"))}
@@ -1214,6 +1222,8 @@ class Agent:
             kanal = str(data.get("media_content_id") or "")
             if data.get("media_content_type") != "channel" or not re.match(KANAL_RE, kanal): raise ValueError("yalnız kanal numarası açılabilir")
             data = {"media_content_type": "channel", "media_content_id": kanal}
+        elif domain in ("select", "number"):
+            data = self.ayar_dogrula(eid, domain, data)
         elif domain == "media_player":
             data = {k: v for k, v in data.items() if k in ("volume_level", "is_volume_muted", "source", "sound_mode")}
             if svc == "turn_on" and self.ent_platform.get(eid) == "webostv":      # 0.12.0: TV'yi ajan uyandırır
@@ -1225,6 +1235,23 @@ class Agent:
                     log.info("cast turn_on: %s", str(e)[:120])
                     raise RuntimeError("Bu cihaz Google Cast ile bağlı ve Cast üzerinden açılamıyor. Home Assistant'a cihazın kendi entegrasyonunu ekle.")
         await self.ha.call({"type": "call_service", "domain": domain, "service": svc, "service_data": data, "target": {"entity_id": eid}})
+
+    def ayar_dogrula(self, eid, domain, data):
+        """0.19.0 cihaz ayarı: seçenek HA'nın verdiği listede, sayı HA'nın verdiği aralıkta olmalı (bozuk/eski istemci cihaza saçma değer yazamaz)."""
+        a = ((self._states.get(eid) or {}).get("attributes") or {})
+        if domain == "select":
+            op = str(data.get("option") if data.get("option") is not None else "")
+            if op not in [str(x) for x in (a.get("options") or [])]: raise ValueError("geçersiz seçenek: " + op[:40])
+            return {"option": op}
+        v = data.get("value")
+        if isinstance(v, bool) or not isinstance(v, (int, float, str)): raise ValueError("sayı bekleniyordu")
+        try: v = float(v)
+        except ValueError: raise ValueError("sayı bekleniyordu")
+        if v != v or v in (float("inf"), float("-inf")): raise ValueError("sayı bekleniyordu")
+        lo, hi = a.get("min"), a.get("max")
+        if isinstance(lo, (int, float)) and v < lo: raise ValueError("en az %s olabilir" % lo)
+        if isinstance(hi, (int, float)) and v > hi: raise ValueError("en çok %s olabilir" % hi)
+        return {"value": int(v) if v == int(v) else v}
 
     # --- 0.12.0 TV'yi açma (Wake on LAN) ---------------------------------------------------------------------------
     async def tv_ac(self, eid):
@@ -1322,6 +1349,8 @@ class Agent:
                 await self.install_update(c); ok = True
             elif c.get("domain") == "j8b" and c.get("service") == "registry":       # 0.8.0 ad/oda/simge/gizle
                 await self.registry_edit(c); ok = True
+            elif c.get("domain") == "j8b" and c.get("service") == "device_edit":    # 0.19.0 cihaz adı/odası
+                await self.device_edit(c); ok = True
             elif c.get("domain") == "j8b" and c.get("service") == "zigbee_permit":  # 0.17.0 Zigbee cihaz ekleme
                 await self.zigbee_permit(c); ok = True
             elif isinstance(c.get("actions"), list):                 # M7: sahne — çoklu eylem, tek ack
@@ -1389,6 +1418,26 @@ class Agent:
             await self.ha.call({"type": "config/device_registry/update", "device_id": dev, "area_id": msg.pop("area_id")})
             if len(msg) > 2: await self.ha.call(msg)               # ad/simge/gizle aynı istekte geldiyse
         await self.sync_registry()                                 # bulut hemen görsün (olayı beklemeden)
+
+    async def device_edit(self, c):
+        """0.19.0 cihazın kendi adı/odası → HA cihaz kayıt defteri (name_by_user, area_id). Boş ad → üreticinin verdiği ad."""
+        if not self.ha_up or self.ha is None:
+            raise RuntimeError("Home Assistant şu an yanıt vermiyor (yeniden başlıyor olabilir)")
+        dev = str(c.get("device_id") or "")
+        if dev == "j8b_cloudless": raise ValueError("j8b Hava sanal bir cihaz; Home Assistant kayıt defterinde yok")
+        if dev not in self.dev_info: raise ValueError("Bu cihaz Home Assistant'ta bulunamadı")
+        msg = {"type": "config/device_registry/update", "device_id": dev}
+        if "name" in c: msg["name_by_user"] = str(c["name"]).strip()[:100] or None
+        yeni = str(c.get("new_area") or "").strip()[:50]
+        if yeni:
+            alanlar = await self.ha.call({"type": "config/area_registry/list"})
+            var = [a for a in alanlar if str(a.get("name", "")).strip().casefold() == yeni.casefold()]
+            msg["area_id"] = var[0]["area_id"] if var else (await self.ha.call({"type": "config/area_registry/create", "name": yeni}))["area_id"]
+        elif "area_id" in c:
+            msg["area_id"] = str(c["area_id"]) or None
+        if len(msg) == 2: raise ValueError("Değiştirilecek alan yok")
+        await self.ha.call(msg)
+        await self.sync_registry()
 
     def schedule_registry(self):
         """HA'da kayıt değişti (ad/oda/yeni cihaz): 3 sn toparla, tek kez yeniden yayınla."""

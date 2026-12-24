@@ -11,6 +11,10 @@ Ortam:
   STATE_FILE    ./.home.json (uuid + mqtt kimliği)  — add-on'da /data/home.json
   INSTALL_TYPE  os | container | core | dev
 İlke: config gelmeden hiçbir state yayınlanmaz; yalnız expose listesindekiler çıkar; attributes'tan kayıt defterinde olanlar atılır.
+0.20.0: ZIGBEE KATILIM BİLDİRİMİ — zigbee_permit artık HA'nın "zha/devices/permit" aboneliğiyle açılır (HA'nın kendi
+        "Cihaz ekle" ekranının yolu); pencere boyunca katılan HER cihaz (yeni ya da zaten kayıtlı olup yeniden bağlanan)
+        event/zigbee_join {device_id, name, ts} ile buluta bildirilir → uygulama "X yeniden bağlandı" yazar. Pencere bitince
+        abonelik kapatılır (HA'nın hata ayıklama günlüğü açık kalmaz). Abonelik yoksa (eski HA) eskisi gibi zha.permit.
 0.19.0: CİHAZ ADI/ODASI + AYARLAR — cmd {domain:j8b, service:device_edit, device_id, name?, area_id?, new_area?} → HA
         config/device_registry/update (name_by_user, area_id). Ayarlar: select.select_option {option} ve number.set_value
         {value}; seçenek durumun options listesinde, sayı min-max arasında olmalı (sirenin sesi/süresi, sensör hassasiyeti).
@@ -72,7 +76,7 @@ except Exception:  # pragma: no cover
 import aiohttp
 import paho.mqtt.client as mqtt
 
-AGENT_VERSION = "0.19.0"
+AGENT_VERSION = "0.20.0"
 START_TS = time.time()
 log = logging.getLogger("j8b")
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -178,6 +182,7 @@ async def ensure_paired(session):
 class HA:
     def __init__(self, session):
         self.s = session; self.ws = None; self.mid = 0; self.pending = {}; self.on_event = None
+        self.subs = {}                                                 # 0.20.0 abonelik id → kendi işleyicisi (ör. zha/devices/permit)
 
     async def connect(self):
         url = HA_URL.replace("http", "ws", 1) + "/api/websocket"
@@ -196,6 +201,21 @@ class HA:
         await self.ws.send_json(msg)
         return await asyncio.wait_for(fut, timeout)
 
+    async def abone(self, msg, isleyici, timeout=20):
+        """0.20.0: olayları ayrı işleyiciye giden abonelik; id'yi döndürür. İşleyici istek gitmeden kaydedilir (yarış yok)."""
+        self.mid += 1; mid = self.mid; msg = dict(msg, id=mid)
+        fut = asyncio.get_event_loop().create_future(); self.pending[mid] = fut; self.subs[mid] = isleyici
+        try:
+            await self.ws.send_json(msg); await asyncio.wait_for(fut, timeout)
+        except BaseException:
+            self.subs.pop(mid, None); self.pending.pop(mid, None); raise
+        return mid
+
+    async def abonelik_bitir(self, mid):
+        if self.subs.pop(mid, None) is None: return
+        try: await self.call({"type": "unsubscribe_events", "subscription": mid}, timeout=10)
+        except Exception as e: log.debug("abonelik %s kapatılamadı: %s", mid, e)
+
     async def reader(self):
         async for m in self.ws:
             if m.type != aiohttp.WSMsgType.TEXT: break
@@ -206,6 +226,9 @@ class HA:
                     if d.get("success"): fut.set_result(d.get("result"))
                     else:                                          # HA hatası {code,message} → okunur metin (kullanıcıya gider)
                         e = d.get("error"); fut.set_exception(RuntimeError(str(e.get("message") or e.get("code")) if isinstance(e, dict) else str(e)))
+            elif d.get("type") == "event" and d.get("id") in self.subs:
+                try: await self.subs[d["id"]](d.get("event"))
+                except Exception as e: log.warning("abonelik işleyicisi hata verdi: %s", e)
             elif d.get("type") == "event" and self.on_event:
                 await self.on_event(d["event"])
         raise ConnectionError("HA websocket kapandı")
@@ -733,6 +756,7 @@ class Agent:
         self.sun = {}; self.sched_fired = {}; self.sched_task = None                                       # 0.5.0 zaman/güneş tetikleri
         self.registry = {}; self.iot_cache = {}; self.ha = None; self.ha_version = ""
         self.zigbee = False                                                                              # 0.17.0 HA'da ZHA yüklü mü
+        self.zb_pencere = None; self.zb_bildirilen = set()                                               # 0.20.0 açık eşleştirme penceresi
         self.loop = None; self.q = asyncio.Queue(); self.session = None
         # 0.6.0: HA ve bulut AYRI izlenir
         self.ha_up = False; self.ha_state = "starting"; self.ha_down_since = None
@@ -1372,8 +1396,38 @@ class Agent:
         try: sure = int(c.get("duration") or 180)
         except (TypeError, ValueError): sure = 180
         sure = max(self.ZIGBEE_SURE[0], min(self.ZIGBEE_SURE[1], sure))
-        await self.ha.call({"type": "call_service", "domain": "zha", "service": "permit", "service_data": {"duration": sure}})
+        await self.zigbee_pencere_kapat()                          # üst üste basış: eski abonelik kapanır, tek pencere
+        self.zb_bildirilen = set()
+        ha = self.ha
+        try:                                                       # 0.20.0: katılanları da görmek için HA'nın kendi ekleme yolu
+            mid = await ha.abone({"type": "zha/devices/permit", "duration": sure}, self.zigbee_katilim)
+        except Exception as e:
+            log.warning("zha/devices/permit kullanılamadı (%s); zha.permit ile açılıyor (katılım bildirilmez)", e)
+            await ha.call({"type": "call_service", "domain": "zha", "service": "permit", "service_data": {"duration": sure}})
+        else:
+            async def bitir():
+                await asyncio.sleep(sure + 10)                     # son cihazın yapılandırması pencereden biraz uzun sürebilir
+                self.zb_pencere = None; await ha.abonelik_bitir(mid)
+            self.zb_pencere = (ha, mid, asyncio.create_task(bitir()))
         log.info("Zigbee: %d sn yeni cihaz kabul ediliyor", sure)
+
+    async def zigbee_pencere_kapat(self):
+        p, self.zb_pencere = self.zb_pencere, None
+        if not p: return
+        ha, mid, gorev = p; gorev.cancel()
+        await ha.abonelik_bitir(mid)
+
+    async def zigbee_katilim(self, ev):
+        """0.20.0: HA ZHA ağ geçidi iletisi. Yalnız 'device_fully_initialized' (cihaz katıldı ve hazır) buluta gider;
+        günlük satırları (log_output) ve diğerleri yok sayılır, YAZDIRILMAZ (ağ ayrıntısı taşıyabilir)."""
+        if not isinstance(ev, dict) or ev.get("type") != "device_fully_initialized": return
+        i = ev.get("device_info") or {}
+        did = str(i.get("device_reg_id") or "")[:64]
+        if not did or did in self.zb_bildirilen: return               # yeni cihazda bu ileti iki kez gelir
+        self.zb_bildirilen.add(did)
+        ad = str(i.get("user_given_name") or i.get("name") or "")[:100]
+        self.pub("event/zigbee_join", {"device_id": did, "name": ad, "ts": int(time.time())}, 1, False)
+        log.info("Zigbee: cihaz katıldı (%s…)", did[:8])
 
     def zigbee_gor(self, var):
         """ZHA durumu değişti → bulut hemen öğrensin (düğme görünsün/gizlensin)."""
